@@ -55,6 +55,7 @@ while (( $# )); do
       echo '  Software fallback: libx264 ultrafast. Override with VIDEO_ENCODER=libx264.'
       echo 'One persistent HLS encoder. Movies and rewind feed a single MPEG-TS pipe.'
       echo '  --ntsc  Close-up CRT: soft SD detail and visible, staggered RGB phosphor cells.'
+      echo '          Fine phosphor grid; uses libx264 ultrafast encoding.'
       echo '          Keeps the picture aspect ratio, output size, and frame rate; no tape damage.'
       echo '  --analog  Add VHS softness, color bleed, grain, scanlines, and tracking errors.'
       echo '  --tape-wear  Start clean; build snow, tracking tears, and wild color shifts.'
@@ -137,6 +138,9 @@ title_override = os.environ['NOW_PLAYING_TITLE']
 show_runtime = os.environ['SHOW_RUNTIME'] == '1'
 analog = os.environ['ANALOG'] == '1'
 ntsc = os.environ['NTSC'] == '1'
+if ntsc:
+    video_encoder = 'libx264'
+    video_preset = 'ultrafast'
 tape_wear = os.environ['TAPE_WEAR'] == '1'
 quote_url = os.environ['QUOTE_BASE_URL'].rstrip('/') + '/NQ'
 default_log = '/tmp/prime-lite-ffmpeg.log' if slug == 'Prime' else f'/tmp/broadcast-{slug}-ffmpeg.log'
@@ -243,16 +247,21 @@ def ntsc_filter():
         f'scale={w}:{h}:flags=bilinear',
         'setsar=1',
         'format=gbrp'))
-    # Two-pixel phosphors with dark gutters, staggered on alternate rows.
+    # Quarter-size phosphors with dark gutters, staggered on alternate rows.
+    # Area-sample one complete repeating tile so subpixel cells blend cleanly.
     # Compute the static mask once; only one multiply runs per video frame.
     cell_x = 'mod(X+3*mod(floor(Y/6),2),9)'
     gap = f'gt(mod({cell_x},3),1)+eq(mod(Y,6),5)'
     mask = ':'.join(
         f"{channel}='if({gap},120,if(eq(floor({cell_x}/3),{index}),255,180))'"
         for index, channel in enumerate('rgb'))
+    repeat = ':'.join(
+        f"{channel}='{channel}(mod(X,9),mod(Y,3))'"
+        for channel in 'rgb')
     return (signal + '[ntsc_lit];'
-            f'nullsrc=size={w}x{h}:rate={fps},trim=end_frame=1,format=gbrp,'
-            f'geq={mask},'
+            f'nullsrc=size=36x12:rate={fps},trim=end_frame=1,format=gbrp,'
+            f'geq={mask},scale=9:3:flags=area,pad={max(w,9)}:{max(h,3)}:0:0,'
+            f'geq={repeat},crop={w}:{h}:0:0,'
             f'loop=loop=-1:size=1:start=0,setpts=N/({fps}*TB)[ntsc_phosphors];'
             '[ntsc_lit][ntsc_phosphors]blend=all_mode=multiply:shortest=1,'
             'format=yuv420p')
