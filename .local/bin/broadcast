@@ -54,9 +54,9 @@ while (( $# )); do
       echo '  Default: 1280x720 @ 24fps, hardware H.264 when available, capped 2.6 Mbps video.'
       echo '  Software fallback: libx264 ultrafast. Override with VIDEO_ENCODER=libx264.'
       echo 'One persistent HLS encoder. Movies and rewind feed a single MPEG-TS pipe.'
-      echo '  --ntsc  Close-up CRT: soft SD detail and visible, staggered RGB phosphor cells.'
+      echo '  --ntsc  CRT scan simulation: alternating fields, beam sweep, and phosphor decay.'
       echo '          Fine phosphor grid; uses libx264 ultrafast encoding.'
-      echo '          Keeps the picture aspect ratio, output size, and frame rate; no tape damage.'
+      echo '          Keeps aspect ratio and output size; displays fields at 59.94 fps.'
       echo '  --analog  Add VHS softness, color bleed, grain, scanlines, and tracking errors.'
       echo '  --tape-wear  Start clean; build snow, tracking tears, and wild color shifts.'
       echo '               Damage increases after every completed play.'
@@ -141,6 +141,8 @@ ntsc = os.environ['NTSC'] == '1'
 if ntsc:
     video_encoder = 'libx264'
     video_preset = 'ultrafast'
+display_fps = '60000/1001' if ntsc else str(fps)
+display_gop = 120 if ntsc else fps * 2
 tape_wear = os.environ['TAPE_WEAR'] == '1'
 quote_url = os.environ['QUOTE_BASE_URL'].rstrip('/') + '/NQ'
 default_log = '/tmp/prime-lite-ffmpeg.log' if slug == 'Prime' else f'/tmp/broadcast-{slug}-ffmpeg.log'
@@ -229,12 +231,38 @@ def draw(file, fontsize, x, y, box=True):
     b = ':box=1:boxcolor=black@0.55:boxborderw=3' if box else ''
     return f"drawtext={f}textfile='{esc(file)}':reload=1:x={x}:y={y}:fontsize={fontsize}:fontcolor=white{b}"
 
+def ntsc_scan_filter(sd_w, sd_h):
+    # Four time samples per 59.94 Hz field. Each sample excites the next
+    # quarter of the raster, on only the current field's odd/even lines.
+    # Persistence carries the previous field forward instead of refreshing it.
+    sample_rate = '240000/1001'
+    decay = math.exp(-(1001 / 240000) / 0.012)
+    # Normalize the mean energy of a line refreshed once per eight samples.
+    gain = 8 * (1 - decay) / (1 - decay ** 8)
+    linear = 'pow(val/65535,2.2)*65535'
+    exposed = f'pow(min(val*{gain:.10f}/65535,1),1/2.2)*65535'
+    active = (f'eq(mod(Y,2),mod(floor(N/4),2))*'
+              f'eq(min(floor(Y*4/{sd_h}),3),mod(N,4))')
+    mask = ':'.join(f"{c}='65535*({active})'" for c in 'rgb')
+    return (
+        'format=gbrp16le,'
+        f"lutrgb=r='{linear}':g='{linear}':b='{linear}',"
+        f'fps=60000/1001,fps={sample_rate}[ntsc_excitation];'
+        f'nullsrc=size=2x{sd_h}:rate={sample_rate},trim=end_frame=8,'
+        f'format=gbrp16le,geq={mask},scale={sd_w}:{sd_h}:flags=neighbor,'
+        'loop=loop=-1:size=8:start=0,'
+        f'setpts=N/({sample_rate}*TB)[ntsc_scan_mask];'
+        '[ntsc_excitation][ntsc_scan_mask]blend=all_mode=multiply:shortest=1,'
+        f'lagfun=decay={decay:.10f},tmix=frames=4,'
+        "select='eq(mod(n,4),3)',setpts=PTS-3*1001/(240000*TB),"
+        'fps=60000/1001,'
+        f"lutrgb=r='{exposed}':g='{exposed}':b='{exposed}',format=gbrp")
+
 def ntsc_filter():
     # An SD signal through a CRT approximation, including the phosphor screen.
     # Sample at SD detail, soften chroma more than luma, then reconstruct with
     # smooth interpolation. Anamorphic sampling preserves the output aspect.
-    # Keep timestamps/fps intact: simulated interlace flicker is distracting on
-    # modern displays, especially with the default 24 fps movie stream.
+    # Simulate the raster at SD resolution before reconstructing the screen.
     sd_w, sd_h = min(w, 640), min(h, 480)
     signal = ','.join((
         f'scale={sd_w}:{sd_h}:flags=area',
@@ -243,7 +271,7 @@ def ntsc_filter():
         'gblur=sigma=1.15:sigmaV=0.25:planes=6',
         'chromashift=cbh=1:crh=1',
         'eq=contrast=1.035:brightness=0.004:saturation=1.04',
-        'drawgrid=width=iw:height=2:thickness=1:color=black@0.035',
+        ntsc_scan_filter(sd_w, sd_h),
         f'scale={w}:{h}:flags=bilinear',
         'setsar=1',
         'format=gbrp'))
@@ -259,10 +287,10 @@ def ntsc_filter():
         f"{channel}='{channel}(mod(X,9),mod(Y,3))'"
         for channel in 'rgb')
     return (signal + '[ntsc_lit];'
-            f'nullsrc=size=36x12:rate={fps},trim=end_frame=1,format=gbrp,'
+            'nullsrc=size=36x12:rate=60000/1001,trim=end_frame=1,format=gbrp,'
             f'geq={mask},scale=9:3:flags=area,pad={max(w,9)}:{max(h,3)}:0:0,'
             f'geq={repeat},crop={w}:{h}:0:0,'
-            f'loop=loop=-1:size=1:start=0,setpts=N/({fps}*TB)[ntsc_phosphors];'
+            'loop=loop=-1:size=1:start=0,setpts=N/(60000/1001*TB)[ntsc_phosphors];'
             '[ntsc_lit][ntsc_phosphors]blend=all_mode=multiply:shortest=1,'
             'format=yuv420p')
 
@@ -714,11 +742,12 @@ def run():
     cmd=[ffmpeg,'-nostdin','-hide_banner','-loglevel','warning',
          '-nostats','-stats_period','5','-progress',str(progress_path),
          '-fflags','+genpts+discardcorrupt','-f','mpegts','-i','pipe:0',*inputs,
-         '-filter_complex_threads','2','-filter_complex',graph,'-map','[v]','-map','0:a:0',
+         '-filter_complex_threads','4' if ntsc else '2',
+         '-filter_complex',graph,'-map','[v]','-map','0:a:0',
          '-af','aresample=48000:async=1000:first_pts=0',
          '-c:v',video_encoder,*encoder_options,'-profile:v','main',
          '-b:v',video_bitrate,'-maxrate',video_maxrate,'-bufsize',video_bufsize,
-         '-g',str(fps*2),'-keyint_min',str(fps*2),
+         '-g',str(display_gop),'-keyint_min',str(display_gop),
          '-pix_fmt','yuv420p',
          '-c:a','aac','-b:a','96k','-ar','48000','-ac','2',
          # Keep two minutes in the playlist, plus 30 retired segments for late clients.
@@ -732,7 +761,7 @@ def run():
     print(f'[Prime Lite] http://{bind}:{port}/{slug}/index.m3u8',flush=True)
     print(f'[Prime Lite] Font: {font or "FFmpeg default"}',flush=True)
     print(f'[Prime Lite] Continuous HLS encoder: PID {encoder.pid}',flush=True)
-    print(f'[Prime Lite] Video: {w}x{h} @ {fps}fps, {video_bitrate}, max {video_maxrate}, encoder {video_encoder}'
+    print(f'[Prime Lite] Video: {w}x{h} @ {display_fps}fps, {video_bitrate}, max {video_maxrate}, encoder {video_encoder}'
           + (f', preset {video_preset}' if video_encoder == 'libx264' else ''),flush=True)
     print(f'[Prime Lite] Encoder speed log: {progress_path}',flush=True)
     print(f'[Prime Lite] Log: {log_path}',flush=True)
