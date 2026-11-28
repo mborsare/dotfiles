@@ -24,6 +24,7 @@ FFPROBE="${FFPROBE:-ffprobe}"
 COMIC_SHANNS_FONT="${COMIC_SHANNS_FONT:-}"
 SHOW_RUNTIME=1
 ANALOG=0
+NTSC=0
 TAPE_WEAR=0
 NOW_PLAYING_TITLE=""
 media_set=0
@@ -39,18 +40,21 @@ while (( $# )); do
       PORT="$2"; shift 2 ;;
     --runtime) SHOW_RUNTIME=1; shift ;;
     --analog) ANALOG=1; shift ;;
+    --ntsc) NTSC=1; shift ;;
     --tape-wear) TAPE_WEAR=1; shift ;;
     --now-playing)
       (( $# >= 2 )) || { echo '--now-playing needs a title' >&2; exit 2; }
       NOW_PLAYING_TITLE="$2"; shift 2 ;;
     --help|-h)
-      echo 'usage: broadcast [MOVIE_OR_DIRECTORY] [--slug NAME] [--port PORT] [--runtime] [--analog] [--tape-wear] [--now-playing TITLE]'
+      echo 'usage: broadcast [MOVIE_OR_DIRECTORY] [--slug NAME] [--port PORT] [--runtime] [--ntsc] [--analog] [--tape-wear] [--now-playing TITLE]'
       echo '  --slug NAME  Stream path (default: Prime; beepbeep uses port 8091).'
       echo '  Default ports: Prime 8090, beepbeep 8091, then 8092 upward per new slug.'
       echo '  --port PORT  Override the automatic HTTP port.'
       echo '  Default: 1280x720 @ 24fps, libx264 superfast, capped 2.6 Mbps video.'
       echo '  Tune with OUTPUT_FPS=30 or VIDEO_PRESET=ultrafast if necessary.'
       echo 'One persistent HLS encoder. Movies and rewind feed a single MPEG-TS pipe.'
+      echo '  --ntsc  CRT television: soft SD detail, RGB phosphor texture, and gentle glow.'
+      echo '          Keeps the picture aspect ratio, output size, and frame rate; no tape damage.'
       echo '  --analog  Add VHS softness, color bleed, grain, scanlines, and tracking errors.'
       echo '  --tape-wear  Start clean; build snow, tracking tears, and wild color shifts.'
       echo '               Damage increases after every completed play.'
@@ -83,7 +87,7 @@ fi
 export STREAM_SLUG PORT BIND_ADDR ROOT_HLS_DIR MEDIA_PATH LOGO_PATH DEFAULT_SIZE OUTPUT_FPS
 export VIDEO_PRESET VIDEO_BITRATE VIDEO_MAXRATE VIDEO_BUFSIZE
 export QUOTE_BASE_URL REWIND_SECONDS FFMPEG FFPROBE COMIC_SHANNS_FONT
-export SHOW_RUNTIME NOW_PLAYING_TITLE ANALOG TAPE_WEAR
+export SHOW_RUNTIME NOW_PLAYING_TITLE ANALOG NTSC TAPE_WEAR
 
 # Continuous Controller
 exec python3 - <<'PY'
@@ -123,6 +127,7 @@ font = os.environ['COMIC_SHANNS_FONT']
 title_override = os.environ['NOW_PLAYING_TITLE']
 show_runtime = os.environ['SHOW_RUNTIME'] == '1'
 analog = os.environ['ANALOG'] == '1'
+ntsc = os.environ['NTSC'] == '1'
 tape_wear = os.environ['TAPE_WEAR'] == '1'
 quote_url = os.environ['QUOTE_BASE_URL'].rstrip('/') + '/NQ'
 default_log = '/tmp/prime-lite-ffmpeg.log' if slug == 'Prime' else f'/tmp/broadcast-{slug}-ffmpeg.log'
@@ -191,6 +196,44 @@ def draw(file, fontsize, x, y, box=True):
     f = f"fontfile='{esc(font)}':" if font else ''
     b = ':box=1:boxcolor=black@0.55:boxborderw=3' if box else ''
     return f"drawtext={f}textfile='{esc(file)}':reload=1:x={x}:y={y}:fontsize={fontsize}:fontcolor=white{b}"
+
+def ntsc_filter():
+    # An SD signal through a CRT approximation, including the phosphor screen.
+    # Sample at SD detail, soften chroma more than luma, then reconstruct with
+    # smooth interpolation. Anamorphic sampling preserves the output aspect.
+    # Keep timestamps/fps intact: simulated interlace flicker is distracting on
+    # modern displays, especially with the default 24 fps movie stream.
+    sd_w, sd_h = min(w, 640), min(h, 480)
+    signal = ','.join((
+        f'scale={sd_w}:{sd_h}:flags=area',
+        'setsar=1',
+        'gblur=sigma=0.28',
+        'gblur=sigma=1.15:sigmaV=0.25:planes=6',
+        'chromashift=cbh=1:crh=1',
+        'eq=contrast=1.035:brightness=0.004:saturation=1.04',
+        'drawgrid=width=iw:height=2:thickness=1:color=black@0.035',
+        f'scale={w}:{h}:flags=bicubic',
+        'setsar=1',
+        'format=gbrp'))
+    # Bloom comes from highlights only, at quarter size for a soft halo with
+    # little streaming overhead. Keep most of the original beam detail.
+    glow_w, glow_h = max(2, w // 4), max(2, h // 4)
+    highlights = "max(val-128,0)*2"
+    # Build the RGB grille once, then repeat it. Applying it at display size
+    # keeps its texture separate from the low-resolution picture underneath.
+    # A restrained mask survives YUV420 encoding without loud colored stripes.
+    return (signal + ',split=2[ntsc_beam][ntsc_glow_in];'
+            f'[ntsc_glow_in]scale={glow_w}:{glow_h}:flags=area,'
+            f"lutrgb=r='{highlights}':g='{highlights}':b='{highlights}',"
+            f'gblur=sigma=1.4,scale={w}:{h}:flags=bilinear[ntsc_glow];'
+            '[ntsc_beam][ntsc_glow]blend=all_mode=screen:all_opacity=0.12[ntsc_lit];'
+            f'nullsrc=size={w}x{h}:rate={fps},trim=end_frame=1,format=gbrp,'
+            "geq=r='if(eq(mod(X,3),0),255,235)':"
+            "g='if(eq(mod(X,3),1),255,235)':"
+            "b='if(eq(mod(X,3),2),255,235)',"
+            f'loop=loop=-1:size=1:start=0,setpts=N/({fps}*TB)[ntsc_phosphors];'
+            '[ntsc_lit][ntsc_phosphors]blend=all_mode=multiply:shortest=1,'
+            'format=yuv420p')
 
 def analog_filter(strength=1.0, reactive=False):
     # --analog applies this after overlays; --tape-wear applies it to the source.
@@ -626,6 +669,8 @@ def run():
     layers.extend((draw(rewind_label,32,'(w-tw)/2','h/2-45',False),
                    draw(rewind_stamp,24,'(w-tw)/2','h/2+8',False)))
     graph+='[decorated]'+','.join(layers)
+    if ntsc:
+        graph += ',' + ntsc_filter()
     if analog:
         graph += '[analog_base];'
         graph += audio_linked_filter('analog_base', '0:a:0',
