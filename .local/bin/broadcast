@@ -3,7 +3,7 @@ set -euo pipefail
 
 # Configuration
 PORT="${PORT:-}"
-STREAM_SLUG="${STREAM_SLUG:-Prime}"
+STREAM_SLUG="${STREAM_SLUG:-}"
 BIND_ADDR="${BIND_ADDR:-127.0.0.1}"
 ROOT_HLS_DIR="${ROOT_HLS_DIR:-$HOME/cloud/broadcast-hls}"
 MEDIA_PATH="${DEFAULT_MEDIA_DIR:-$HOME/Documents/Will-broadcast}"
@@ -11,9 +11,9 @@ LOGO_PATH="${LOGO_PATH:-$HOME/.local/share/broadcast/mike-logo.png}"
 DEFAULT_SIZE="${DEFAULT_SIZE:-1280:720}"
 # Movies and most animation are 24 fps. Override with OUTPUT_FPS=30 if needed.
 OUTPUT_FPS="${OUTPUT_FPS:-24}"
-# Encoder quality/speed knob: superfast is a substantial CPU reduction vs veryfast.
-# ultrafast is available if the host still cannot maintain real time.
-VIDEO_PRESET="${VIDEO_PRESET:-superfast}"
+# Prefer hardware encoding; keep the software fallback cheap.
+VIDEO_ENCODER="${VIDEO_ENCODER:-auto}"
+VIDEO_PRESET="${VIDEO_PRESET:-ultrafast}"
 VIDEO_BITRATE="${VIDEO_BITRATE:-2000k}"
 VIDEO_MAXRATE="${VIDEO_MAXRATE:-2600k}"
 VIDEO_BUFSIZE="${VIDEO_BUFSIZE:-5200k}"
@@ -47,13 +47,14 @@ while (( $# )); do
       NOW_PLAYING_TITLE="$2"; shift 2 ;;
     --help|-h)
       echo 'usage: broadcast [MOVIE_OR_DIRECTORY] [--slug NAME] [--port PORT] [--runtime] [--ntsc] [--analog] [--tape-wear] [--now-playing TITLE]'
-      echo '  --slug NAME  Stream path (default: Prime; beepbeep uses port 8091).'
+      echo '  --slug NAME  Override the stream path (default: media directory name).'
+      echo '               A file in movies/ or the movies/ directory uses movies.'
       echo '  Default ports: Prime 8090, beepbeep 8091, then 8092 upward per new slug.'
       echo '  --port PORT  Override the automatic HTTP port.'
-      echo '  Default: 1280x720 @ 24fps, libx264 superfast, capped 2.6 Mbps video.'
-      echo '  Tune with OUTPUT_FPS=30 or VIDEO_PRESET=ultrafast if necessary.'
+      echo '  Default: 1280x720 @ 24fps, hardware H.264 when available, capped 2.6 Mbps video.'
+      echo '  Software fallback: libx264 ultrafast. Override with VIDEO_ENCODER=libx264.'
       echo 'One persistent HLS encoder. Movies and rewind feed a single MPEG-TS pipe.'
-      echo '  --ntsc  CRT television: soft SD detail, RGB phosphor texture, and gentle glow.'
+      echo '  --ntsc  Close-up CRT: soft SD detail and visible, staggered RGB phosphor cells.'
       echo '          Keeps the picture aspect ratio, output size, and frame rate; no tape damage.'
       echo '  --analog  Add VHS softness, color bleed, grain, scanlines, and tracking errors.'
       echo '  --tape-wear  Start clean; build snow, tracking tears, and wild color shifts.'
@@ -67,11 +68,18 @@ while (( $# )); do
        MEDIA_PATH="$1"; media_set=1; shift ;;
   esac
 done
+[[ -e "$MEDIA_PATH" ]] || { echo "Missing media: $MEDIA_PATH" >&2; exit 1; }
+if [[ -z "$STREAM_SLUG" ]]; then
+  if [[ -d "$MEDIA_PATH" ]]; then
+    STREAM_SLUG="$(cd -- "$MEDIA_PATH" && basename -- "$PWD")"
+  else
+    STREAM_SLUG="$(cd -- "$(dirname -- "$MEDIA_PATH")" && basename -- "$PWD")"
+  fi
+fi
 [[ "$STREAM_SLUG" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || { echo 'Invalid stream slug' >&2; exit 2; }
 if [[ -n "$PORT" ]]; then
   [[ "$PORT" =~ ^[0-9]+$ ]] && (( 10#$PORT >= 1 && 10#$PORT <= 65535 )) || { echo 'Invalid port' >&2; exit 2; }
 fi
-[[ -e "$MEDIA_PATH" ]] || { echo "Missing media: $MEDIA_PATH" >&2; exit 1; }
 for binary in "$FFMPEG" "$FFPROBE" python3; do
   command -v "$binary" >/dev/null || { echo "Missing $binary" >&2; exit 1; }
 done
@@ -85,7 +93,7 @@ if [[ ! -f "$COMIC_SHANNS_FONT" ]]; then
 fi
 [[ -f "$COMIC_SHANNS_FONT" ]] || COMIC_SHANNS_FONT=''
 export STREAM_SLUG PORT BIND_ADDR ROOT_HLS_DIR MEDIA_PATH LOGO_PATH DEFAULT_SIZE OUTPUT_FPS
-export VIDEO_PRESET VIDEO_BITRATE VIDEO_MAXRATE VIDEO_BUFSIZE
+export VIDEO_ENCODER VIDEO_PRESET VIDEO_BITRATE VIDEO_MAXRATE VIDEO_BUFSIZE
 export QUOTE_BASE_URL REWIND_SECONDS FFMPEG FFPROBE COMIC_SHANNS_FONT
 export SHOW_RUNTIME NOW_PLAYING_TITLE ANALOG NTSC TAPE_WEAR
 
@@ -117,6 +125,7 @@ logo = Path(os.environ['LOGO_PATH']).expanduser()
 w, h = [int(x) for x in os.environ['DEFAULT_SIZE'].split(':')]
 fps = int(os.environ['OUTPUT_FPS'])
 video_preset = os.environ['VIDEO_PRESET']
+video_encoder = os.environ['VIDEO_ENCODER']
 video_bitrate = os.environ['VIDEO_BITRATE']
 video_maxrate = os.environ['VIDEO_MAXRATE']
 video_bufsize = os.environ['VIDEO_BUFSIZE']
@@ -149,6 +158,25 @@ if w % 2 or h % 2 or w < 2 or h < 2 or fps < 1:
     raise SystemExit('DEFAULT_SIZE must have even positive dimensions; FPS >=1')
 if video_preset not in {'ultrafast','superfast','veryfast','faster','fast','medium'}:
     raise SystemExit('VIDEO_PRESET must be an x264 speed preset')
+if video_encoder not in {'auto', 'libx264', 'h264_videotoolbox'}:
+    raise SystemExit('VIDEO_ENCODER must be auto, libx264, or h264_videotoolbox')
+if video_encoder == 'auto':
+    video_encoder = 'libx264'
+    if sys.platform == 'darwin':
+        try:
+            check = subprocess.run(
+                [ffmpeg, '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
+                 f'color=size={w}x{h}:rate={fps}', '-frames:v', '1',
+                 '-c:v', 'h264_videotoolbox', '-b:v', video_bitrate,
+                 '-realtime', '1', '-prio_speed', '1', '-f', 'null', '-'],
+                stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
+            if check.returncode == 0:
+                video_encoder = 'h264_videotoolbox'
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+encoder_options = (['-realtime', '1', '-prio_speed', '1']
+                   if video_encoder == 'h264_videotoolbox'
+                   else ['-preset', video_preset, '-threads', '2', '-sc_threshold', '0'])
 
 def atomic(path, value):
     # Writers can overlap at movie/rewind boundaries. Never share a staging
@@ -212,25 +240,19 @@ def ntsc_filter():
         'chromashift=cbh=1:crh=1',
         'eq=contrast=1.035:brightness=0.004:saturation=1.04',
         'drawgrid=width=iw:height=2:thickness=1:color=black@0.035',
-        f'scale={w}:{h}:flags=bicubic',
+        f'scale={w}:{h}:flags=bilinear',
         'setsar=1',
         'format=gbrp'))
-    # Bloom comes from highlights only, at quarter size for a soft halo with
-    # little streaming overhead. Keep most of the original beam detail.
-    glow_w, glow_h = max(2, w // 4), max(2, h // 4)
-    highlights = "max(val-128,0)*2"
-    # Build the RGB grille once, then repeat it. Applying it at display size
-    # keeps its texture separate from the low-resolution picture underneath.
-    # A restrained mask survives YUV420 encoding without loud colored stripes.
-    return (signal + ',split=2[ntsc_beam][ntsc_glow_in];'
-            f'[ntsc_glow_in]scale={glow_w}:{glow_h}:flags=area,'
-            f"lutrgb=r='{highlights}':g='{highlights}':b='{highlights}',"
-            f'gblur=sigma=1.4,scale={w}:{h}:flags=bilinear[ntsc_glow];'
-            '[ntsc_beam][ntsc_glow]blend=all_mode=screen:all_opacity=0.12[ntsc_lit];'
+    # Two-pixel phosphors with dark gutters, staggered on alternate rows.
+    # Compute the static mask once; only one multiply runs per video frame.
+    cell_x = 'mod(X+3*mod(floor(Y/6),2),9)'
+    gap = f'gt(mod({cell_x},3),1)+eq(mod(Y,6),5)'
+    mask = ':'.join(
+        f"{channel}='if({gap},120,if(eq(floor({cell_x}/3),{index}),255,180))'"
+        for index, channel in enumerate('rgb'))
+    return (signal + '[ntsc_lit];'
             f'nullsrc=size={w}x{h}:rate={fps},trim=end_frame=1,format=gbrp,'
-            "geq=r='if(eq(mod(X,3),0),255,235)':"
-            "g='if(eq(mod(X,3),1),255,235)':"
-            "b='if(eq(mod(X,3),2),255,235)',"
+            f'geq={mask},'
             f'loop=loop=-1:size=1:start=0,setpts=N/({fps}*TB)[ntsc_phosphors];'
             '[ntsc_lit][ntsc_phosphors]blend=all_mode=multiply:shortest=1,'
             'format=yuv420p')
@@ -460,7 +482,7 @@ def quote_worker():
 
 # Pre-normalize each program to identical MPEG-TS transport parameters.
 # One HLS encoder reads the concatenated bytes without closing stdin.
-transport_video = ['-c:v','mpeg2video','-q:v','4','-g',str(2*fps),
+transport_video = ['-c:v','mpeg2video','-threads','2','-q:v','4','-g',str(2*fps),
                    '-pix_fmt','yuv420p']
 transport_audio = ['-c:a','mp2','-b:a','128k','-ar','48000','-ac','2']
 transport_output = ['-f','mpegts','-mpegts_flags','+resend_headers','pipe:1']
@@ -683,11 +705,11 @@ def run():
     cmd=[ffmpeg,'-nostdin','-hide_banner','-loglevel','warning',
          '-nostats','-stats_period','5','-progress',str(progress_path),
          '-fflags','+genpts+discardcorrupt','-f','mpegts','-i','pipe:0',*inputs,
-         '-filter_complex',graph,'-map','[v]','-map','0:a:0',
+         '-filter_complex_threads','2','-filter_complex',graph,'-map','[v]','-map','0:a:0',
          '-af','aresample=48000:async=1000:first_pts=0',
-         '-c:v','libx264','-preset',video_preset,'-profile:v','main',
+         '-c:v',video_encoder,*encoder_options,'-profile:v','main',
          '-b:v',video_bitrate,'-maxrate',video_maxrate,'-bufsize',video_bufsize,
-         '-g',str(fps*2),'-keyint_min',str(fps*2),'-sc_threshold','0',
+         '-g',str(fps*2),'-keyint_min',str(fps*2),
          '-pix_fmt','yuv420p',
          '-c:a','aac','-b:a','96k','-ar','48000','-ac','2',
          # Keep two minutes in the playlist, plus 30 retired segments for late clients.
@@ -701,7 +723,8 @@ def run():
     print(f'[Prime Lite] http://{bind}:{port}/{slug}/index.m3u8',flush=True)
     print(f'[Prime Lite] Font: {font or "FFmpeg default"}',flush=True)
     print(f'[Prime Lite] Continuous HLS encoder: PID {encoder.pid}',flush=True)
-    print(f'[Prime Lite] Video: {w}x{h} @ {fps}fps, {video_bitrate}, max {video_maxrate}, preset {video_preset}',flush=True)
+    print(f'[Prime Lite] Video: {w}x{h} @ {fps}fps, {video_bitrate}, max {video_maxrate}, encoder {video_encoder}'
+          + (f', preset {video_preset}' if video_encoder == 'libx264' else ''),flush=True)
     print(f'[Prime Lite] Encoder speed log: {progress_path}',flush=True)
     print(f'[Prime Lite] Log: {log_path}',flush=True)
     try:
