@@ -136,12 +136,72 @@ if [[ -o interactive ]]; then
   sleep 0.1
   printf "\r\033[K      %b%s%b\n" "$byline_color" "$bio_msg" "$reset"
 
-  # Glitch the PRIME logo, then settle on the original artwork.
+  # Choose artwork by short hostname, then glitch and settle on the logo.
   () {
+    local machine_name=${HOST%%.*}
+    machine_name=${(L)machine_name}
     local logo_text
     local -a logo_rows glitch_chars
     local frame row col span tint line noise
-    logo_text=$(cat <<'EOF'
+    local logo_width=0 logo_height
+    case "$machine_name" in
+      desk)
+        logo_text=$(cat <<'EOF'
+▓█████▄ ▓█████   ██████  ██ ▄█▀
+▒██▀ ██▌▓█   ▀ ▒██    ▒  ██▄█▒
+░██   █▌▒███   ░ ▓██▄   ▓███▄░
+░▓█▄   ▌▒▓█  ▄   ▒   ██▒▓██ █▄
+░▒████▓ ░▒████▒▒██████▒▒▒██▒ █▄
+ ▒▒▓  ▒ ░░ ▒░ ░▒ ▒▓▒ ▒ ░▒ ▒▒ ▓▒
+ ░ ▒  ▒  ░ ░  ░░ ░▒  ░ ░░ ░▒ ▒░
+ ░ ░  ░    ░   ░  ░  ░  ░ ░░ ░
+   ░       ░  ░      ░  ░  ░
+ ░
+EOF
+)
+        ;;
+      trooper)
+        logo_text=$(cat <<'EOF'
+  █████
+ ░░███
+ ███████   ████████   ██████   ██████  ████████   ██████  ████████
+░░░███░   ░░███░░███ ███░░███ ███░░███░░███░░███ ███░░███░░███░░███
+  ░███     ░███ ░░░ ░███ ░███░███ ░███ ░███ ░███░███████  ░███ ░░░
+  ░███ ███ ░███     ░███ ░███░███ ░███ ░███ ░███░███░░░   ░███
+  ░░█████  █████    ░░██████ ░░██████  ░███████ ░░██████  █████
+   ░░░░░  ░░░░░      ░░░░░░   ░░░░░░   ░███░░░   ░░░░░░  ░░░░░
+                                       ░███
+                                       █████
+                                      ░░░░░
+EOF
+)
+        ;;
+      oldbook)
+        logo_text=$(cat <<'EOF'
+  --------   ----         ----------   -----------    --------     --------   ----    ----
+ **********  ****         ************ ***********   **********   **********  ****   ****
+----    ---- ----         --        -- ----       - ----    ---- ----    ---- ----  ----
+***      *** ****         **        ** ***********  ***      *** ***      *** *********
+---      --- ----         --        -- -----------  ---      --- ---      --- ---------
+****    **** ************ **        ** ****       * ****    **** ****    **** ****  ****
+ ----------  ------------ ------------ -----------   ----------   ----------  ----   ----
+  ********   ************ **********   ***********    ********     ********   ****    ****
+EOF
+)
+        ;;
+      primebook)
+        logo_text=$(cat <<'EOF'
+█ ▄▄  █▄▄▄▄ ▄█ █▀▄▀█ ▄███▄   ███   ████▄ ████▄ █  █▀
+█   █ █  ▄▀ ██ █ █ █ █▀   ▀  █  █  █   █ █   █ █▄█
+█▀▀▀  █▀▀▌  ██ █ ▄ █ ██▄▄    █ ▀ ▄ █   █ █   █ █▀▄
+█     █  █  ▐█ █   █ █▄   ▄▀ █  ▄▀ ▀████ ▀████ █  █
+ █      █    ▐    █  ▀███▀   ███                 █
+  ▀    ▀         ▀                              ▀
+EOF
+)
+        ;;
+      prime)
+        logo_text=$(cat <<'EOF'
 ██▓███   ██▀███   ██▓ ███▄ ▄███▓▓█████ 
 ▓██░  ██▒▓██ ▒ ██▒▓██▒▓██▒▀█▀ ██▒▓█   ▀ 
 ▓██░ ██▓▒▓██ ░▄█ ▒▒██▒▓██    ▓██░▒███   
@@ -153,17 +213,25 @@ if [[ -o interactive ]]; then
             ░      ░         ░      ░  ░
 EOF
 )
+        ;;
+      *) logo_text=$machine_name ;;
+    esac
     logo_rows=("${(@f)logo_text}")
+    logo_height=$#logo_rows
+    for line in "${logo_rows[@]}"; do
+      (( ${#line} > logo_width )) && logo_width=${#line}
+    done
     glitch_chars=('░' '▒' '▓' '█' '/' '_' '+')
     printf '\n'
 
-    # Redraw only when the terminal has enough room for the whole logo.
-    if [[ -t 1 && "$TERM" != dumb ]] && (( COLUMNS >= 48 && LINES >= 16 )); then
+    # Leave a spare column to prevent wrapping during cursor redraws.
+    if [[ -t 1 && "$TERM" != dumb ]] &&
+       (( COLUMNS > logo_width && LINES >= logo_height + 7 )); then
       for frame in {1..12}; do
-        for row in {1..9}; do
+        for (( row = 1; row <= logo_height; row++ )); do
           line=${logo_rows[$row]}
           tint=$RANDOM_COL
-          if (( RANDOM % 3 == 0 )); then
+          if (( ${#line} >= 4 && RANDOM % 3 == 0 )); then
             if (( RANDOM % 3 == 0 )); then
               noise='mjb'
               span=3
@@ -176,16 +244,15 @@ EOF
             line[$col,$(( col + span - 1 ))]=$noise
             tint=${prime_colors[$(( 1 + RANDOM % $#prime_colors ))]}
           fi
-          printf '\r\033[38;5;%sm%s\033[0m\n' "$tint" "${(r:40:)line}"
+          printf '\r\033[38;5;%sm%s\033[0m\n' "$tint" "${(r:$logo_width:)line}"
         done
         sleep 0.04
-        printf '\033[9A'
+        printf '\033[%dA' "$logo_height"
       done
     fi
 
-    for row in {1..9}; do
-      line=${logo_rows[$row]}
-      printf '\r\033[38;5;%sm%s\033[0m\n' "$RANDOM_COL" "${(r:40:)line}"
+    for line in "${logo_rows[@]}"; do
+      printf '\r\033[38;5;%sm%s\033[0m\n' "$RANDOM_COL" "$line"
     done
   }
 
