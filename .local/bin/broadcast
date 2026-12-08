@@ -17,7 +17,6 @@ VIDEO_PRESET="${VIDEO_PRESET:-ultrafast}"
 VIDEO_BITRATE="${VIDEO_BITRATE:-2000k}"
 VIDEO_MAXRATE="${VIDEO_MAXRATE:-2600k}"
 VIDEO_BUFSIZE="${VIDEO_BUFSIZE:-5200k}"
-QUOTE_BASE_URL="${QUOTE_BASE_URL:-https://weather.mborsare.workers.dev/prime/weather}"
 REWIND_SECONDS="${REWIND_SECONDS:-10}"
 FFMPEG="${FFMPEG:-ffmpeg}"
 FFPROBE="${FFPROBE:-ffprobe}"
@@ -95,7 +94,7 @@ fi
 [[ -f "$COMIC_SHANNS_FONT" ]] || COMIC_SHANNS_FONT=''
 export STREAM_SLUG PORT BIND_ADDR ROOT_HLS_DIR MEDIA_PATH LOGO_PATH DEFAULT_SIZE OUTPUT_FPS
 export VIDEO_ENCODER VIDEO_PRESET VIDEO_BITRATE VIDEO_MAXRATE VIDEO_BUFSIZE
-export QUOTE_BASE_URL REWIND_SECONDS FFMPEG FFPROBE COMIC_SHANNS_FONT
+export REWIND_SECONDS FFMPEG FFPROBE COMIC_SHANNS_FONT
 export SHOW_RUNTIME NOW_PLAYING_TITLE ANALOG NTSC TAPE_WEAR
 
 # Continuous Controller
@@ -110,6 +109,7 @@ import random
 import select
 import shutil
 import signal
+import socket
 import subprocess
 import sys
 import tempfile
@@ -144,7 +144,7 @@ if ntsc:
 display_fps = '60000/1001' if ntsc else str(fps)
 display_gop = 120 if ntsc else fps * 2
 tape_wear = os.environ['TAPE_WEAR'] == '1'
-quote_url = os.environ['QUOTE_BASE_URL'].rstrip('/') + '/NQ'
+quote_url = 'https://query1.finance.yahoo.com/v8/finance/chart/NQ%3DF?range=1d&interval=1m'
 default_log = '/tmp/prime-lite-ffmpeg.log' if slug == 'Prime' else f'/tmp/broadcast-{slug}-ffmpeg.log'
 log_path = Path(os.environ.get('FFMPEG_LOG', default_log))
 progress_path = Path(os.environ.get('FFMPEG_PROGRESS', f'/tmp/broadcast-{slug}-progress.log'))
@@ -152,6 +152,7 @@ out = root/slug
 work = Path(tempfile.mkdtemp(prefix='prime-lite-'))
 stop = threading.Event()
 mode = ['movie']
+quote_overlay_lock = threading.Lock()
 processes = []
 playlist = []
 playlist_index = 0
@@ -413,19 +414,6 @@ def fmt(ms):
     hour, minute = divmod(minute,60)
     return f'{hour:02}:{minute:02}:{sec:02}.{milli:03}'
 
-def extract(d):
-    if isinstance(d,dict):
-        for k in ('price','last','mark','close','c','value'):
-            if d.get(k) is not None: return d[k]
-        for k in ('priceSeries','prices','data','series'):
-            if d.get(k): return extract(d[k])
-        hi=d.get('hi',d.get('high'))
-        lo=d.get('lo',d.get('low'))
-        if hi is not None and lo is not None: return (float(hi)+float(lo))/2
-        raise ValueError('No price')
-    if isinstance(d,list): return extract(d[-1])
-    return d
-
 class Handler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=str(root), **kwargs)
@@ -450,6 +438,7 @@ class Server(http.server.ThreadingHTTPServer):
         super().handle_error(request, client_address)
 
 quote_file=work/'quote.txt'
+quote_price = '-----'  # Published by quote_worker; read by the one-second overlay ticker.
 title_file=work/'title.txt'
 runtime_file=work/'runtime.txt'
 uptime_file=work/'uptime.txt'
@@ -469,53 +458,70 @@ def uptime_worker():
         hours, remainder = divmod(int(time.monotonic()-broadcast_started), 3600)
         minutes, seconds = divmod(remainder, 60)
         atomic(uptime_file, f'UP {hours:02}:{minutes:02}:{seconds:02}')
+        with quote_overlay_lock:
+            if mode[0] == 'movie':
+                atomic(quote_file, time.strftime('%H:%M') + '  NQ ' + quote_price)
         stop.wait(1)
 
 def fetch_nq_price():
-    urls = [
-        quote_url,
-        'https://query1.finance.yahoo.com/v8/finance/chart/NQ%3DF?range=1d&interval=1m',
-        'https://query2.finance.yahoo.com/v8/finance/chart/NQ%3DF?range=1d&interval=1m',
-    ]
-    errors = []
-    for url in urls:
-        try:
-            request = urllib.request.Request(url, headers={
-                'User-Agent': 'Mozilla/5.0 (compatible; PrimeLite/1.3)',
-                'Accept': 'application/json',
-            })
-            with urllib.request.urlopen(request, timeout=5) as response:
-                payload = json.load(response)
-            if url == quote_url:
-                value = extract(payload)
-            else:
-                result = payload['chart']['result'][0]
-                value = (result.get('meta') or {}).get('regularMarketPrice')
-                if value is None:
-                    closes = result['indicators']['quote'][0]['close']
-                    value = next(price for price in reversed(closes) if price is not None)
-            value = float(value)
-            if not math.isfinite(value):
-                raise ValueError('Non-finite price')
-            return value
-        except Exception as exc:
-            errors.append(f'{url}: {exc}')
-    raise ValueError('; '.join(errors))
+    # Direct Yahoo request. No worker, API key, or external Python package.
+    request = urllib.request.Request(quote_url, headers={
+        'User-Agent': 'Mozilla/5.0 (compatible; PrimeLite/1.3)',
+        'Accept': 'application/json',
+    })
+    try:
+        with urllib.request.urlopen(request, timeout=5) as response:
+            payload = json.load(response)
+    except OSError as exc:
+        if isinstance(getattr(exc, 'reason', exc), socket.gaierror):
+            raise RuntimeError('DNS resolution failed for Yahoo Finance') from exc
+        raise
+    result = payload['chart']['result'][0]
+    value = (result.get('meta') or {}).get('regularMarketPrice')
+    if value is None:
+        closes = result['indicators']['quote'][0]['close']
+        value = next((price for price in reversed(closes) if price is not None), None)
+    if value is None:
+        raise ValueError('No NQ price in Yahoo response')
+    value = float(value)
+    if not math.isfinite(value) or value <= 0:
+        raise ValueError('Invalid NQ price')
+    return value
 
 def quote_worker():
-    price='-----'
-    next_refresh=0
+    global quote_price
+    retry_delay = 60
+    offline_since = None
+    last_report = None
     while not stop.is_set():
-        now=time.monotonic()
-        if now >= next_refresh:
-            next_refresh=now+15
-            try:
-                price=str(math.trunc(fetch_nq_price()))
-            except Exception as exc:
-                print(f'[Prime Lite] NQ: {exc}',file=sys.stderr,flush=True)
-        if mode[0]=='movie':
-            atomic(quote_file, time.strftime('%H:%M')+'  NQ '+price)
-        stop.wait(1)
+        try:
+            value = str(math.trunc(fetch_nq_price()))
+        except Exception as exc:
+            if stop.is_set():
+                break
+            # Never pair a stale quote with the current clock as if it were live.
+            quote_price = '-----'
+            now = time.monotonic()
+            if offline_since is None:
+                offline_since = now
+            # Report the transition immediately and then at most every 5 minutes.
+            if last_report is None or now - last_report >= 300:
+                print(f'[Prime Lite:{slug}] NQ unavailable: {exc}; retry in {retry_delay}s',
+                      file=sys.stderr, flush=True)
+                last_report = now
+            if stop.wait(retry_delay):
+                break
+            retry_delay = min(retry_delay * 2, 300)
+        else:
+            if stop.is_set():
+                break
+            quote_price = value
+            if offline_since is not None:
+                print(f'[Prime Lite:{slug}] NQ restored', file=sys.stderr, flush=True)
+            offline_since = last_report = None
+            retry_delay = 60
+            if stop.wait(60):
+                break
 
 # Pre-normalize each program to identical MPEG-TS transport parameters.
 # One HLS encoder reads the concatenated bytes without closing stdin.
@@ -642,7 +648,8 @@ def source_files():
 
 def movie(path, encoder):
     global resume_offset
-    mode[0]='movie'
+    with quote_overlay_lock:
+        mode[0]='movie'
     atomic(loop_file,f'LOOP {completed_plays.get(path, 0)}')
     atomic(title_file,'On now:  '+(title_override or path.stem))
     atomic(rewind_label,'')
@@ -678,8 +685,9 @@ def movie(path, encoder):
     return duration,byte_count
 
 def rewind(path, duration, encoder):
-    mode[0]='rewind'
-    atomic(quote_file,'')
+    with quote_overlay_lock:
+        mode[0]='rewind'
+        atomic(quote_file,'')
     atomic(title_file,'')
     atomic(runtime_file,'')
     atomic(rewind_label,'')
