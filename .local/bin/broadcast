@@ -3,9 +3,9 @@ set -euo pipefail
 
 # Configuration
 PORT="${PORT:-}"
-STREAM_SLUG="${STREAM_SLUG:-}"
+STREAM_SLUG="" # Derive from the supplied media directory; never inherit channel identity.
 BIND_ADDR="${BIND_ADDR:-127.0.0.1}"
-ROOT_HLS_DIR="${ROOT_HLS_DIR:-$HOME/cloud/broadcast-hls}"
+ROOT_HLS_DIR="${ROOT_HLS_DIR:-$HOME/mnt/cloud/broadcast-hls}"
 MEDIA_PATH="${DEFAULT_MEDIA_DIR:-$HOME/Documents/Will-broadcast}"
 LOGO_PATH="${LOGO_PATH:-$HOME/.local/share/broadcast/mike-logo.png}"
 DEFAULT_SIZE="${DEFAULT_SIZE:-1280:720}"
@@ -53,6 +53,8 @@ while (( $# )); do
       echo '  Default: 1280x720 @ 24fps, hardware H.264 when available, capped 2.6 Mbps video.'
       echo '  Software fallback: libx264 ultrafast. Override with VIDEO_ENCODER=libx264.'
       echo 'One persistent HLS encoder. Movies and rewind feed a single MPEG-TS pipe.'
+      echo '  SOURCE_CACHE_MIB=0 direct source reads (default); set 1536 for optional RAM cache.'
+      echo '  SOURCE_WARM_MIB=16, SOURCE_WARM_SECONDS=8: bounded initial cushion.'
       echo '  --ntsc  CRT scan simulation: alternating fields, beam sweep, and phosphor decay.'
       echo '          Fine phosphor grid; uses libx264 ultrafast encoding.'
       echo '          Keeps aspect ratio and output size; displays fields at 59.94 fps.'
@@ -71,9 +73,9 @@ done
 [[ -e "$MEDIA_PATH" ]] || { echo "Missing media: $MEDIA_PATH" >&2; exit 1; }
 if [[ -z "$STREAM_SLUG" ]]; then
   if [[ -d "$MEDIA_PATH" ]]; then
-    STREAM_SLUG="$(cd -- "$MEDIA_PATH" && basename -- "$PWD")"
+    STREAM_SLUG="$(basename -- "${MEDIA_PATH%/}")"
   else
-    STREAM_SLUG="$(cd -- "$(dirname -- "$MEDIA_PATH")" && basename -- "$PWD")"
+    STREAM_SLUG="$(basename -- "$(dirname -- "$MEDIA_PATH")")"
   fi
 fi
 [[ "$STREAM_SLUG" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || { echo 'Invalid stream slug' >&2; exit 2; }
@@ -100,6 +102,7 @@ export SHOW_RUNTIME NOW_PLAYING_TITLE ANALOG NTSC TAPE_WEAR
 # Continuous Controller
 exec python3 - <<'PY'
 import fcntl
+from collections import OrderedDict
 import http.server
 import json
 import math
@@ -144,6 +147,12 @@ if ntsc:
 display_fps = '60000/1001' if ntsc else str(fps)
 display_gop = 120 if ntsc else fps * 2
 tape_wear = os.environ['TAPE_WEAR'] == '1'
+source_cache_mib = int(os.environ.get('SOURCE_CACHE_MIB', '0'))
+source_warm_mib = int(os.environ.get('SOURCE_WARM_MIB', '16'))
+source_warm_seconds = float(os.environ.get('SOURCE_WARM_SECONDS', '8'))
+if not 0 <= source_warm_mib <= 1024 or not math.isfinite(source_warm_seconds) or not 0 <= source_warm_seconds <= 60:
+    raise SystemExit('Invalid source warmup settings')
+if not 0 <= source_cache_mib <= 2048: raise SystemExit('SOURCE_CACHE_MIB must be 0..2048')
 quote_url = 'https://query1.finance.yahoo.com/v8/finance/chart/NQ%3DF?range=1d&interval=1m'
 default_log = '/tmp/prime-lite-ffmpeg.log' if slug == 'Prime' else f'/tmp/broadcast-{slug}-ffmpeg.log'
 log_path = Path(os.environ.get('FFMPEG_LOG', default_log))
@@ -437,6 +446,204 @@ class Server(http.server.ThreadingHTTPServer):
             return
         super().handle_error(request, client_address)
 
+class SourceCache:
+    """Bounded local RAM read-ahead, with seekable HTTP for FFmpeg/ffprobe."""
+    block_size = 1024 * 1024
+
+    def __init__(self, path, mib):
+        self.fd = os.open(path, os.O_RDONLY)
+        self.size = os.fstat(self.fd).st_size
+        self.limit = max(4, mib)
+        self.ahead = max(1, self.limit * 2 // 3)
+        self.blocks = OrderedDict()
+        self.pending = OrderedDict()
+        # Begin sequential read-ahead immediately, including during metadata probing.
+        # A requested seek always takes priority over speculative reads.
+        self.cursor = 0
+        if self.size: self.pending[0] = None
+        self.error = None
+        self.closed = False
+        self.cv = threading.Condition()
+        self.path = path
+        self.token = os.urandom(16).hex()
+        cache = self
+
+        class RangeHandler(http.server.BaseHTTPRequestHandler):
+            protocol_version = 'HTTP/1.1'
+            def log_message(self, *args): pass
+            def do_HEAD(self): self.serve(False)
+            def do_GET(self): self.serve(True)
+            def serve(self, body):
+                from urllib.parse import urlsplit
+                target = urlsplit(self.path).path
+                if target not in (cache.probe_path, cache.play_path):
+                    self.send_error(404); return
+                size = cache.size
+                start, end = 0, size - 1
+                requested = self.headers.get('Range')
+                if requested:
+                    try:
+                        unit, spec = requested.split('=', 1)
+                        first, last = spec.split('-', 1)
+                        if unit != 'bytes' or not size: raise ValueError()
+                        if first:
+                            start = int(first)
+                            end = min(end, int(last)) if last else end
+                        else:
+                            count = int(last)
+                            if count <= 0: raise ValueError()
+                            start = max(0, size-count)
+                        if not 0 <= start <= end < size: raise ValueError()
+                    except (ValueError, TypeError):
+                        self.send_response(416)
+                        self.send_header('Content-Range', f'bytes */{size}')
+                        self.send_header('Content-Length', '0')
+                        self.send_header('Connection', 'close')
+                        self.end_headers(); self.close_connection = True; return
+                self.send_response(206 if requested else 200)
+                self.send_header('Accept-Ranges', 'bytes')
+                self.send_header('Content-Type', 'application/octet-stream')
+                self.send_header('Content-Length', str(max(0,end-start+1)))
+                if requested: self.send_header('Content-Range', f'bytes {start}-{end}/{size}')
+                self.send_header('Connection', 'close')
+                self.end_headers()
+                self.close_connection = True
+                if not body: return
+                try:
+                    self.connection.settimeout(60)
+                    pos = start
+                    while pos <= end and not cache.closed and not stop.is_set():
+                        index, offset = divmod(pos, cache.block_size)
+                        data = cache.get(index, target == cache.play_path)
+                        part = memoryview(data)[offset:offset + end-pos+1]
+                        if not part: break
+                        self.wfile.write(part)
+                        pos += len(part)
+                except (OSError, TimeoutError):
+                    pass  # FFmpeg may close a range early when seeking.
+
+        self.probe_path = f'/{self.token}/probe{path.suffix.lower()}'
+        self.play_path = f'/{self.token}/play{path.suffix.lower()}'
+        try:
+            self.server = Server(('127.0.0.1', 0), RangeHandler)
+        except Exception:
+            os.close(self.fd)
+            raise
+        base = f'http://127.0.0.1:{self.server.server_port}'
+        self.probe_url, self.play_url = base+self.probe_path, base+self.play_path
+        self.worker = threading.Thread(target=self.fill, daemon=True)
+        self.worker.start()
+        self.http = threading.Thread(target=self.server.serve_forever, kwargs={'poll_interval': .1}, daemon=True)
+        self.http.start()
+
+    def get(self, index, prefetch):
+        deadline = time.monotonic()+45
+        with self.cv:
+            if prefetch:
+                self.cursor = index
+            if index not in self.blocks:
+                self.pending[index] = None
+            self.cv.notify_all()
+            while True:
+                if self.closed or stop.is_set(): raise OSError('Source cache closed')
+                if index in self.blocks:
+                    self.blocks.move_to_end(index)
+                    return self.blocks[index]
+                if self.error: raise OSError(str(self.error))
+                remaining = deadline-time.monotonic()
+                if remaining <= 0: raise TimeoutError('Source read stalled')
+                self.cv.wait(min(remaining, .5))
+
+    def warm(self, mib, seconds):
+        # Warm only the beginning of the program; resumed playback seeks directly.
+        # Never delay startup to fill the entire forward window.
+        target = min(mib, self.ahead, (self.size+self.block_size-1)//self.block_size)
+        deadline = time.monotonic()+seconds
+        with self.cv:
+            while not self.closed and not stop.is_set() and not self.error:
+                ready = 0
+                while ready < target and ready in self.blocks:
+                    ready += 1
+                remaining = deadline-time.monotonic()
+                if ready >= target or remaining <= 0:
+                    return ready
+                self.cv.wait(min(remaining, .25))
+        return 0
+
+    def fill(self):
+        total = (self.size+self.block_size-1)//self.block_size
+        try:
+            while True:
+                with self.cv:
+                    while True:
+                        if self.closed or stop.is_set(): return
+                        if self.pending:
+                            index = next(iter(self.pending))
+                            if index in self.blocks:
+                                self.pending.pop(index, None); continue
+                            break
+                        if self.cursor is not None:
+                            index = next((i for i in range(self.cursor+1,min(total,self.cursor+1+self.ahead))
+                                          if i not in self.blocks), None)
+                            if index is not None: break
+                        self.cv.wait(.5)
+                offset = index*self.block_size
+                length = min(self.block_size, self.size-offset)
+                # pread is seek-independent, and short reads are not assumed to be EOF.
+                data = bytearray()
+                while len(data) < length:
+                    chunk = os.pread(self.fd, length-len(data), offset+len(data))
+                    if not chunk: raise OSError('Unexpected end of source file')
+                    data.extend(chunk)
+                with self.cv:
+                    if self.closed or stop.is_set(): return
+                    self.blocks[index] = bytes(data)
+                    self.blocks.move_to_end(index)
+                    self.pending.pop(index, None)
+                    while len(self.blocks) > self.limit:
+                        # Preserve the current forward window and outstanding requests.
+                        victim = next((k for k in self.blocks if k != index and k not in self.pending
+                                       and (self.cursor is None or not self.cursor <= k <= self.cursor+self.ahead)), None)
+                        if victim is None:
+                            victim = next(k for k in self.blocks if k != index)
+                        del self.blocks[victim]
+                    self.cv.notify_all()
+        except OSError as exc:
+            with self.cv:
+                self.error = exc
+                self.cv.notify_all()
+        finally:
+            os.close(self.fd)
+
+    def __enter__(self): return self
+    def __exit__(self, *_):
+        with self.cv:
+            self.closed = True
+            self.blocks.clear()
+            self.pending.clear()
+            self.cv.notify_all()
+        self.server.shutdown()
+        self.server.server_close()
+        self.http.join(timeout=1)
+        # A failed external drive can block pread in the kernel. Do not hang shutdown.
+        self.worker.join(timeout=.2)
+
+
+def media_info(source):
+    result = subprocess.run([ffprobe, '-v','error','-show_entries',
+        'format=duration:stream=codec_type','-of','json',str(source)],
+        capture_output=True, text=True, timeout=45)
+    if result.returncode != 0:
+        raise RuntimeError(f'Media probe failed: {result.stderr.strip()[-300:]}')
+    info = json.loads(result.stdout)
+    streams = info.get('streams', [])
+    if not any(s.get('codec_type') == 'video' for s in streams):
+        raise RuntimeError('No video stream found')
+    try: duration = float(info.get('format', {}).get('duration', 0))
+    except (ValueError, TypeError): duration = 0
+    return duration if math.isfinite(duration) else 0, any(s.get('codec_type') == 'audio' for s in streams)
+
+
 quote_file=work/'quote.txt'
 quote_price = '-----'  # Published by quote_worker; read by the one-second overlay ticker.
 title_file=work/'title.txt'
@@ -530,11 +737,12 @@ transport_video = ['-c:v','mpeg2video','-threads','2','-q:v','4','-g',str(2*fps)
 transport_audio = ['-c:a','mp2','-b:a','128k','-ar','48000','-ac','2']
 transport_output = ['-f','mpegts','-mpegts_flags','+resend_headers','pipe:1']
 
-def transport_movie(path, offset=0):
-    has_audio='audio' in probe(path,'stream=codec_type')
+def transport_movie(path, offset=0, source=None, has_audio=None):
+    if source is None: source=path
+    if has_audio is None: has_audio='audio' in probe(source,'stream=codec_type')
     cmd=[ffmpeg,'-nostdin','-hide_banner','-loglevel','error']
     if offset: cmd+=['-ss',str(offset)]
-    cmd+=['-re','-i',str(path)]
+    cmd+=['-re','-i',str(source)]
     if not has_audio:
         cmd+=['-re','-f','lavfi','-i','anullsrc=r=48000:cl=stereo']
     vf=(f'fps={fps},scale={w}:{h}:force_original_aspect_ratio=decrease,'
@@ -647,6 +855,13 @@ def source_files():
     return files
 
 def movie(path, encoder):
+    # Probe and playback share one cache. No full-file copy or size threshold.
+    if source_cache_mib:
+        with SourceCache(path, source_cache_mib) as cache:
+            return movie_cached(path, encoder, cache.probe_url, cache.play_url, cache)
+    return movie_cached(path, encoder, path, path)
+
+def movie_cached(path, encoder, probe_source, play_source, cache=None):
     global resume_offset
     with quote_overlay_lock:
         mode[0]='movie'
@@ -657,9 +872,17 @@ def movie(path, encoder):
     print(f'[Prime Lite] Playing: {path.name} at {resume_offset:.1f}s',flush=True)
     if tape_wear:
         print(f'[Prime Lite] Tape wear: {completed_plays.get(path, 0)} completed plays',flush=True)
-    duration_str=probe(path,'format=duration')
-    try: duration=float(duration_str)
-    except ValueError: duration=0
+    if cache is None:
+        # Match the original direct-file probe behavior, too.
+        duration_str=probe(path,'format=duration')
+        try: duration=float(duration_str)
+        except ValueError: duration=0
+        has_audio=None
+    else:
+        duration, has_audio = media_info(probe_source)
+    if cache is not None and resume_offset <= 0 and source_warm_mib and source_warm_seconds:
+        ready = cache.warm(source_warm_mib, source_warm_seconds)
+        print(f'[Prime Lite] RAM cushion: {ready} MiB blocks; forward target {cache.ahead} MiB, capacity {cache.limit} MiB', flush=True)
     runtime_stop=threading.Event()
     runtime_thread=None
     if show_runtime:
@@ -674,7 +897,7 @@ def movie(path, encoder):
         runtime_thread=threading.Thread(target=runtime_worker,daemon=True)
         runtime_thread.start()
     try:
-        byte_count=pump(transport_movie(path,resume_offset),encoder)
+        byte_count=pump(transport_movie(path,resume_offset,play_source,has_audio),encoder)
     except Exception:
         resume_offset+=transport_position
         raise
@@ -704,8 +927,15 @@ def run():
     if out.is_symlink():
         server.server_close()
         raise RuntimeError('Stream output must not be a symlink')
-    if out.exists(): shutil.rmtree(out)
-    out.mkdir(parents=True)
+    out.mkdir(parents=True, exist_ok=True)
+    # Reset only broadcaster-generated HLS files, under the existing channel lock.
+    # Clear the old manifest before segments so it cannot advertise deleted files.
+    (out/'index.m3u8').unlink(missing_ok=True)
+    (out/'index.m3u8.tmp').unlink(missing_ok=True)
+    import re
+    for old_segment in out.glob('seg_*.ts*'):
+        if re.fullmatch(r'seg_(?:[0-9a-f]{16}_)?[0-9]+\.ts(?:\.tmp)?', old_segment.name):
+            old_segment.unlink(missing_ok=True)
     channel = {'number': '03' if slug == 'Prime' else '04', 'name': 'PRIME' if slug == 'Prime' else slug.upper(), 'path': f'/{slug}/index.m3u8'}
     atomic(out/'channel.json', json.dumps(channel))
     # Alternate channels never replace the legacy broadcaster's shared index.
