@@ -6,7 +6,7 @@ PORT="${PORT:-}"
 STREAM_SLUG="" # Derive from the supplied media directory; never inherit channel identity.
 BIND_ADDR="${BIND_ADDR:-127.0.0.1}"
 ROOT_HLS_DIR="${ROOT_HLS_DIR:-$HOME/mnt/cloud/broadcast-hls}"
-MEDIA_PATH="${DEFAULT_MEDIA_DIR:-$HOME/Documents/Will-broadcast}"
+MEDIA_PATH="${DEFAULT_MEDIA_DIR:-.}"
 LOGO_PATH="${LOGO_PATH:-$HOME/.local/share/broadcast/mike-logo.png}"
 DEFAULT_SIZE="${DEFAULT_SIZE:-1280:720}"
 # Movies and most animation are 24 fps. Override with OUTPUT_FPS=30 if needed.
@@ -73,9 +73,9 @@ done
 [[ -e "$MEDIA_PATH" ]] || { echo "Missing media: $MEDIA_PATH" >&2; exit 1; }
 if [[ -z "$STREAM_SLUG" ]]; then
   if [[ -d "$MEDIA_PATH" ]]; then
-    STREAM_SLUG="$(basename -- "${MEDIA_PATH%/}")"
+    STREAM_SLUG="$(CDPATH= cd -- "$MEDIA_PATH" && basename -- "$PWD")"
   else
-    STREAM_SLUG="$(basename -- "$(dirname -- "$MEDIA_PATH")")"
+    STREAM_SLUG="$(CDPATH= cd -- "$(dirname -- "$MEDIA_PATH")" && basename -- "$PWD")"
   fi
 fi
 [[ "$STREAM_SLUG" =~ ^[A-Za-z0-9][A-Za-z0-9_-]*$ ]] || { echo 'Invalid stream slug' >&2; exit 2; }
