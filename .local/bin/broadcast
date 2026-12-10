@@ -53,6 +53,7 @@ while (( $# )); do
       echo '  Default: 1280x720 @ 24fps, hardware H.264 when available, capped 2.6 Mbps video.'
       echo '  Software fallback: libx264 ultrafast. Override with VIDEO_ENCODER=libx264.'
       echo 'One persistent HLS encoder. Movies and rewind feed a single MPEG-TS pipe.'
+      echo '  Multi-file channels show Title (now) > Next > After that during playback.'
       echo '  SOURCE_CACHE_MIB=0 direct source reads (default); set 1536 for optional RAM cache.'
       echo '  SOURCE_WARM_MIB=16, SOURCE_WARM_SECONDS=8: bounded initial cushion.'
       echo '  --ntsc  CRT scan simulation: alternating fields, beam sweep, and phosphor decay.'
@@ -854,6 +855,26 @@ def source_files():
     random.shuffle(files)
     return files
 
+def program_line(files, index, current):
+    # One line, with room at bottom left for the existing playback clock.
+    current = ' '.join(current.split())
+    prefix = '▶ '
+    if len(files) < 2:
+        return prefix + current
+    titles = [current, *(' '.join(files[(index+i) % len(files)].stem.split()) for i in (1, 2))]
+    separator = ' · '
+    budget = max(0, (w-190)//8 - len(prefix) - 2*len(separator))
+    # Allocate unused space from short titles to long ones.
+    limits = [0, 0, 0]
+    while budget and any(n < len(t) for n, t in zip(limits, titles)):
+        for i, t in enumerate(titles):
+            if budget and limits[i] < len(t):
+                limits[i] += 1
+                budget -= 1
+    def shorten(t, n):
+        return t if len(t) <= n else (t[:n-1]+'…' if n else '')
+    return prefix + separator.join(shorten(t,n) for t,n in zip(titles,limits))
+
 def movie(path, encoder):
     # Probe and playback share one cache. No full-file copy or size threshold.
     if source_cache_mib:
@@ -866,7 +887,7 @@ def movie_cached(path, encoder, probe_source, play_source, cache=None):
     with quote_overlay_lock:
         mode[0]='movie'
     atomic(loop_file,f'LOOP {completed_plays.get(path, 0)}')
-    atomic(title_file,'On now:  '+(title_override or path.stem))
+    atomic(title_file,program_line(playlist, playlist_index, title_override or path.stem))
     atomic(rewind_label,'')
     atomic(rewind_stamp,'')
     print(f'[Prime Lite] Playing: {path.name} at {resume_offset:.1f}s',flush=True)
@@ -958,10 +979,11 @@ def run():
     else:
         graph+='[base]null[decorated];'
         inputs=[]
+    # Keep the original HUD height: the entire queue is one text line.
     layers=[draw(uptime_file,12,'24','20'),
             draw(loop_file,12,'w-tw-24','20'),
             draw(quote_file,12,'w-tw-24','h-th-56'),
-            draw(title_file,11,'w-tw-24','h-th-37')]
+            draw(title_file,11,'w-tw-24','h-th-37')+':expansion=none']
     if show_runtime: layers.append(draw(runtime_file,12,'24','h-th-34'))
     layers.extend((draw(rewind_label,32,'(w-tw)/2','h/2-45',False),
                    draw(rewind_stamp,24,'(w-tw)/2','h/2+8',False)))
@@ -1078,3 +1100,4 @@ finally:
     log_file.close()
     shutil.rmtree(work,ignore_errors=True)
 PY
+
