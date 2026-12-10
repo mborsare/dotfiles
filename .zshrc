@@ -389,7 +389,7 @@ alias re='source ~/.zshrc'
 alias rename='mv'
 alias rithmic='wine "$HOME/.wine/drive_c/Program Files (x86)/Rithmic/Rithmic Trader Pro/Rithmic Trader Pro.exe"'
 alias scrap='${EDITOR:-nvim} -c "setlocal buftype=nofile bufhidden=wipe noswapfile"'
-alias stream='$HOME/stream.sh'
+alias clippy='pbcopy <'
 unalias torrent 2>/dev/null
 function torrent {
   command aria2c "$@"
