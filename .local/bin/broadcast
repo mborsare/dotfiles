@@ -238,8 +238,9 @@ def resolve_port(root, slug, requested=None):
 def esc(value):
     return str(value).replace('\\', '\\\\').replace(':', '\\:').replace("'", "\\'").replace(',', '\\,')
 
-def draw(file, fontsize, x, y, box=True):
-    f = f"fontfile='{esc(font)}':" if font else ''
+def draw(file, fontsize, x, y, box=True, font_override=None):
+    chosen_font = font if font_override is None else font_override
+    f = f"fontfile='{esc(chosen_font)}':" if chosen_font else ''
     b = ':box=1:boxcolor=black@0.55:boxborderw=3' if box else ''
     return f"drawtext={f}textfile='{esc(file)}':reload=1:x={x}:y={y}:fontsize={fontsize}:fontcolor=white{b}"
 
@@ -857,15 +858,13 @@ def source_files():
     return files
 
 def program_line(files, index, current, starts=None):
-    # One line, with room at bottom left for the existing playback clock.
-    current = ' '.join(current.split())
-    titles = [current, *(' '.join(files[(index+i) % len(files)].stem.split()) for i in range(1, min(3, len(files))))]
-    separators = ['  /', ' //'][:len(titles)-1]
-    suffixes = [''] * len(titles) if starts is None else [
-        ' ' + (time.strftime('%H:%M', time.localtime(t)) if t is not None else '--:--')
-        for t in starts[:len(titles)]]
-    budget = max(0, (w-190)//8 - 1 - sum(map(len, separators)) - sum(map(len, suffixes)))
-    # Allocate unused space from short titles to long ones.
+    # Times are the visual separators. Reserve half the previous line budget.
+    titles = [' '.join(current.split()), *(' '.join(files[(index+i) % len(files)].stem.split())
+              for i in range(1, min(3, len(files))))]
+    times = [time.strftime('%H:%M', time.localtime(t)) if t is not None else '--:--'
+             for t in (starts or [None]*len(titles))[:len(titles)]]
+    # A conservative 8 pixels per cell at 11px, including inter-program gaps.
+    budget = max(0, max(0,w-190)//16 - sum(len(t)+1 for t in times) - 2*(len(titles)-1))
     limits = [0] * len(titles)
     while budget and any(n < len(t) for n, t in zip(limits, titles)):
         for i, t in enumerate(titles):
@@ -874,8 +873,12 @@ def program_line(files, index, current, starts=None):
                 budget -= 1
     def shorten(t, n):
         return t if len(t) <= n else (t[:n-3]+'...' if n > 3 else t[:n])
-    shown = [shorten(t,n)+suffix for t,n,suffix in zip(titles,limits,suffixes)]
-    return '>' + shown[0] + ''.join(sep + title for sep, title in zip(separators, shown[1:]))
+    shown = [shorten(t,n) for t,n in zip(titles,limits)]
+    line = '  '.join(t+' '+name for t,name in zip(times,shown))
+    # Same drawtext instance, same atomic update, ASCII-only underline layer.
+    underline = '  '.join('_'*len(t)+' '*(1+len(name)) for t,name in zip(times,shown))
+    return line+'\n'+underline.rstrip()
+
 
 def valid_duration(value):
     return math.isfinite(value) and value > 0
@@ -1018,11 +1021,24 @@ def run():
     else:
         graph+='[base]null[decorated];'
         inputs=[]
-    # Keep the original HUD height: the entire queue is one text line.
+    # Keep the lineup at the lower right. Its second text row is just the underline.
+    lineup_font = font
+    if lineup_font and shutil.which('fc-scan'):
+        try:
+            spacing = subprocess.check_output(['fc-scan','--format','%{spacing}',lineup_font],
+                                              text=True,timeout=3).strip()
+            if spacing not in ('100','110'):
+                lineup_font = ''
+        except (OSError, subprocess.SubprocessError):
+            pass
+    lineup_layer = draw(title_file,11,'w-tw-24','h-th-34',font_override=lineup_font)
+    if not lineup_font:
+        lineup_layer += ':font=monospace'
+    lineup_layer += ':expansion=none:line_spacing=-10:text_shaping=0'
     layers=[draw(uptime_file,12,'24','20'),
             draw(loop_file,12,'w-tw-24','20'),
             draw(quote_file,12,'w-tw-24','h-th-56'),
-            draw(title_file,11,'w-tw-24','h-th-37')+':expansion=none']
+            lineup_layer]
     if show_runtime: layers.append(draw(runtime_file,12,'24','h-th-34'))
     layers.extend((draw(rewind_label,32,'(w-tw)/2','h/2-45',False),
                    draw(rewind_stamp,24,'(w-tw)/2','h/2+8',False)))
