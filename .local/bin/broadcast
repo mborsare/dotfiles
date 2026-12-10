@@ -53,7 +53,7 @@ while (( $# )); do
       echo '  Default: 1280x720 @ 24fps, hardware H.264 when available, capped 2.6 Mbps video.'
       echo '  Software fallback: libx264 ultrafast. Override with VIDEO_ENCODER=libx264.'
       echo 'One persistent HLS encoder. Movies and rewind feed a single MPEG-TS pipe.'
-      echo '  Channels show [Current] Next After that during playback.'
+      echo '  Channels show >Current  /Next //After that during playback.'
       echo '  SOURCE_CACHE_MIB=0 direct source reads (default); set 1536 for optional RAM cache.'
       echo '  SOURCE_WARM_MIB=16, SOURCE_WARM_SECONDS=8: bounded initial cushion.'
       echo '  --ntsc  CRT scan simulation: alternating fields, beam sweep, and phosphor decay.'
@@ -859,8 +859,8 @@ def program_line(files, index, current):
     # One line, with room at bottom left for the existing playback clock.
     current = ' '.join(current.split())
     titles = [current, *(' '.join(files[(index+i) % len(files)].stem.split()) for i in range(1, min(3, len(files))))]
-    separator = ' '
-    budget = max(0, (w-190)//8 - 2 - (len(titles)-1)*len(separator))
+    separators = ['  /', ' //'][:len(titles)-1]
+    budget = max(0, (w-190)//8 - 1 - sum(map(len, separators)))
     # Allocate unused space from short titles to long ones.
     limits = [0] * len(titles)
     while budget and any(n < len(t) for n, t in zip(limits, titles)):
@@ -871,8 +871,7 @@ def program_line(files, index, current):
     def shorten(t, n):
         return t if len(t) <= n else (t[:n-3]+'...' if n > 3 else t[:n])
     shown = [shorten(t,n) for t,n in zip(titles,limits)]
-    shown[0] = "[" + shown[0] + "]"
-    return separator.join(shown)
+    return '>' + shown[0] + ''.join(sep + title for sep, title in zip(separators, shown[1:]))
 
 def movie(path, encoder):
     # Probe and playback share one cache. No full-file copy or size threshold.
