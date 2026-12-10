@@ -170,6 +170,7 @@ resume_offset = 0.0
 transport_position = 0.0
 broadcast_started = time.monotonic()
 completed_plays = {}
+schedule_durations = {}
 
 if w % 2 or h % 2 or w < 2 or h < 2 or fps < 1:
     raise SystemExit('DEFAULT_SIZE must have even positive dimensions; FPS >=1')
@@ -855,12 +856,15 @@ def source_files():
     random.shuffle(files)
     return files
 
-def program_line(files, index, current):
+def program_line(files, index, current, starts=None):
     # One line, with room at bottom left for the existing playback clock.
     current = ' '.join(current.split())
     titles = [current, *(' '.join(files[(index+i) % len(files)].stem.split()) for i in range(1, min(3, len(files))))]
     separators = ['  /', ' //'][:len(titles)-1]
-    budget = max(0, (w-190)//8 - 1 - sum(map(len, separators)))
+    suffixes = [''] * len(titles) if starts is None else [
+        ' ' + (time.strftime('%H:%M', time.localtime(t)) if t is not None else '--:--')
+        for t in starts[:len(titles)]]
+    budget = max(0, (w-190)//8 - 1 - sum(map(len, separators)) - sum(map(len, suffixes)))
     # Allocate unused space from short titles to long ones.
     limits = [0] * len(titles)
     while budget and any(n < len(t) for n, t in zip(limits, titles)):
@@ -870,8 +874,19 @@ def program_line(files, index, current):
                 budget -= 1
     def shorten(t, n):
         return t if len(t) <= n else (t[:n-3]+'...' if n > 3 else t[:n])
-    shown = [shorten(t,n) for t,n in zip(titles,limits)]
+    shown = [shorten(t,n)+suffix for t,n,suffix in zip(titles,limits,suffixes)]
     return '>' + shown[0] + ''.join(sep + title for sep, title in zip(separators, shown[1:]))
+
+def valid_duration(value):
+    return math.isfinite(value) and value > 0
+
+
+def schedule_start_times(start, duration, next_duration=None):
+    following = start + duration if valid_duration(duration) else None
+    third = (following + next_duration if following is not None
+             and next_duration is not None and valid_duration(next_duration) else None)
+    return [start, following, third]
+
 
 def movie(path, encoder):
     # Probe and playback share one cache. No full-file copy or size threshold.
@@ -902,7 +917,32 @@ def movie_cached(path, encoder, probe_source, play_source, cache=None):
     if cache is not None and resume_offset <= 0 and source_warm_mib and source_warm_seconds:
         ready = cache.warm(source_warm_mib, source_warm_seconds)
         print(f'[Prime Lite] RAM cushion: {ready} MiB blocks; forward target {cache.ahead} MiB, capacity {cache.limit} MiB', flush=True)
+    # Estimate source airtimes, not client-side HLS presentation times. Probe
+    # only the next title for the third start, without delaying playback.
+    if valid_duration(duration):
+        schedule_durations[path] = duration
+    current_start = time.time() - resume_offset
+    current_title = title_override or path.stem
+    index = playlist_index
+    next_path = playlist[(index+1) % len(playlist)] if len(playlist)>2 else None
+    next_duration = schedule_durations.get(next_path)
+    schedule_lock = threading.Lock()
     runtime_stop=threading.Event()
+    atomic(title_file,program_line(playlist,index,current_title,
+           schedule_start_times(current_start,duration,next_duration)))
+    if next_path is not None and next_duration is None:
+        def schedule_worker():
+            try:
+                value = float(probe(next_path,'format=duration'))
+                if not valid_duration(value): return
+            except (ValueError, OSError, subprocess.TimeoutExpired):
+                return
+            schedule_durations[next_path] = value
+            with schedule_lock:
+                if not runtime_stop.is_set():
+                    atomic(title_file,program_line(playlist,index,current_title,
+                           schedule_start_times(current_start,duration,value)))
+        threading.Thread(target=schedule_worker,daemon=True).start()
     runtime_thread=None
     if show_runtime:
         def runtime_worker():
@@ -921,7 +961,8 @@ def movie_cached(path, encoder, probe_source, play_source, cache=None):
         resume_offset+=transport_position
         raise
     finally:
-        runtime_stop.set()
+        with schedule_lock:
+            runtime_stop.set()
         if runtime_thread is not None:
             runtime_thread.join()
     return duration,byte_count
