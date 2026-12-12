@@ -26,6 +26,8 @@ ANALOG=0
 NTSC=0
 TAPE_WEAR=0
 NOW_PLAYING_TITLE=""
+START_FILE=""
+START_AT="0"
 media_set=0
 
 # Arguments
@@ -38,6 +40,12 @@ while (( $# )); do
       (( $# >= 2 )) || { echo '--port needs a number' >&2; exit 2; }
       PORT="$2"; shift 2 ;;
     --runtime) SHOW_RUNTIME=1; shift ;;
+    --start-file)
+      (( $# >= 2 )) && [[ -n "$2" ]] || { echo '--start-file needs a file' >&2; exit 2; }
+      START_FILE="$2"; shift 2 ;;
+    --start-at)
+      (( $# >= 2 )) && [[ -n "$2" ]] || { echo '--start-at needs a timestamp' >&2; exit 2; }
+      START_AT="$2"; shift 2 ;;
     --analog) ANALOG=1; shift ;;
     --ntsc) NTSC=1; shift ;;
     --tape-wear) TAPE_WEAR=1; shift ;;
@@ -45,7 +53,12 @@ while (( $# )); do
       (( $# >= 2 )) || { echo '--now-playing needs a title' >&2; exit 2; }
       NOW_PLAYING_TITLE="$2"; shift 2 ;;
     --help|-h)
-      echo 'usage: broadcast [MOVIE_OR_DIRECTORY] [--slug NAME] [--port PORT] [--runtime] [--ntsc] [--analog] [--tape-wear] [--now-playing TITLE]'
+      echo 'usage: broadcast [MOVIE_OR_DIRECTORY] [--start-file FILE] [--start-at TIME] [--slug NAME] [--port PORT] [--runtime] [--ntsc] [--analog] [--tape-wear] [--now-playing TITLE]'
+      echo '  --start-file FILE  Play this file first, then the shuffled directory lineup.'
+      echo '                     Accepts a path or a filename relative to the media directory.'
+      echo '  --start-at TIME    Initial playhead: seconds, 99m, 1.5h, MM:SS, or HH:MM:SS.'
+      echo '                     Applies only to the first play; later files start at zero.'
+      echo '  Example: broadcast movies --start-file "My Movie.mkv" --start-at 01:12:30'
       echo '  --slug NAME  Override the stream path (default: media directory name).'
       echo '               A file in movies/ or the movies/ directory uses movies.'
       echo '  Default ports: Prime 8090, beepbeep 8091, then 8092 upward per new slug.'
@@ -99,6 +112,7 @@ export STREAM_SLUG PORT BIND_ADDR ROOT_HLS_DIR MEDIA_PATH LOGO_PATH DEFAULT_SIZE
 export VIDEO_ENCODER VIDEO_PRESET VIDEO_BITRATE VIDEO_MAXRATE VIDEO_BUFSIZE
 export REWIND_SECONDS FFMPEG FFPROBE COMIC_SHANNS_FONT
 export SHOW_RUNTIME NOW_PLAYING_TITLE ANALOG NTSC TAPE_WEAR
+export START_FILE START_AT
 
 # Continuous Controller
 exec python3 - <<'PY'
@@ -110,6 +124,7 @@ import math
 import os
 from pathlib import Path
 import random
+import re
 import select
 import shutil
 import signal
@@ -126,6 +141,28 @@ port = int(os.environ['PORT']) if os.environ['PORT'] else None
 bind = os.environ['BIND_ADDR']
 root = Path(os.environ['ROOT_HLS_DIR']).expanduser()
 media = Path(os.environ['MEDIA_PATH']).expanduser()
+start_file = os.environ['START_FILE']
+
+def parse_start_at(value):
+    unit = re.fullmatch(r'([0-9]+(?:\.[0-9]+)?)([hms])', value)
+    if unit:
+        seconds = float(unit[1]) * {'h': 3600, 'm': 60, 's': 1}[unit[2]]
+        if not math.isfinite(seconds):
+            raise SystemExit('Invalid --start-at: timestamp must be finite')
+        return seconds
+    if not re.fullmatch(r'[0-9]+(?::[0-9]{1,2}){0,2}(?:\.[0-9]+)?', value):
+        raise SystemExit('Invalid --start-at: use nonnegative seconds, 99m, 1.5h, MM:SS, or HH:MM:SS')
+    parts = [float(part) for part in value.split(':')]
+    if any(part >= 60 for part in parts[1:]):
+        raise SystemExit('Invalid --start-at: seconds and minutes after a colon must be below 60')
+    seconds = 0.0
+    for part in parts:
+        seconds = seconds * 60 + part
+    if not math.isfinite(seconds):
+        raise SystemExit('Invalid --start-at: timestamp must be finite')
+    return seconds
+
+initial_offset = parse_start_at(os.environ['START_AT'])
 logo = Path(os.environ['LOGO_PATH']).expanduser()
 w, h = [int(x) for x in os.environ['DEFAULT_SIZE'].split(':')]
 fps = int(os.environ['OUTPUT_FPS'])
@@ -166,7 +203,7 @@ quote_overlay_lock = threading.Lock()
 processes = []
 playlist = []
 playlist_index = 0
-resume_offset = 0.0
+resume_offset = initial_offset
 transport_position = 0.0
 broadcast_started = time.monotonic()
 completed_plays = {}
@@ -847,14 +884,22 @@ def pump(cmd, encoder):
     return transferred
 
 def source_files():
-    if media.is_file(): return [media]
     # AppleDouble sidecars retain the movie extension but contain metadata.
-    files=[p for p in media.rglob('*') if p.is_file()
+    files=[media] if media.is_file() else [p for p in media.rglob('*') if p.is_file()
            and not p.name.startswith('._')
            and '__MACOSX' not in p.relative_to(media).parts
            and p.suffix.lower() in
            ('.mp4','.mkv','.mov','.m4v','.webm')]
     random.shuffle(files)
+    if start_file:
+        requested = Path(start_file).expanduser()
+        base = media if media.is_dir() else media.parent
+        candidates = {requested.resolve(), (base/requested).resolve()}
+        chosen = next((p for p in files if p.resolve() in candidates), None)
+        if chosen is None:
+            raise SystemExit(f'Invalid --start-file: no matching playable file in {media}: {start_file}')
+        files.remove(chosen)
+        files.insert(0, chosen)
     return files
 
 def program_line(files, index, current, starts=None):
@@ -1105,6 +1150,17 @@ def shutdown(signum,frame):
     stop.set()
     for proc in list(processes):
         if proc.poll() is None: proc.terminate()
+
+playlist = source_files()
+if not playlist:
+    raise SystemExit('No playable media found')
+if initial_offset:
+    try:
+        initial_duration = float(probe(playlist[0], 'format=duration'))
+    except (ValueError, OSError, subprocess.TimeoutExpired) as exc:
+        raise SystemExit(f'Cannot check --start-at against the starting file: {exc}')
+    if not valid_duration(initial_duration) or initial_offset >= initial_duration:
+        raise SystemExit('--start-at must be earlier than the starting file duration')
 
 signal.signal(signal.SIGINT,shutdown)
 signal.signal(signal.SIGTERM,shutdown)
