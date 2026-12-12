@@ -172,6 +172,7 @@ video_bitrate = os.environ['VIDEO_BITRATE']
 video_maxrate = os.environ['VIDEO_MAXRATE']
 video_bufsize = os.environ['VIDEO_BUFSIZE']
 rewind_secs = max(0.1, float(os.environ['REWIND_SECONDS']))
+rewind_duration = rewind_secs + 1.35
 ffmpeg = os.environ['FFMPEG']
 ffprobe = os.environ['FFPROBE']
 font = os.environ['COMIC_SHANNS_FONT']
@@ -904,8 +905,11 @@ def source_files():
 
 def program_line(files, index, current, starts=None):
     # Times are the visual separators. Reserve half the previous line budget.
+    count = 3 if len(files) == 1 else min(3, len(files))
     titles = [' '.join(current.split()), *(' '.join(files[(index+i) % len(files)].stem.split())
-              for i in range(1, min(3, len(files))))]
+              for i in range(1, count))]
+    if len(files) == 1:
+        titles = [titles[0]] * count
     times = [time.strftime('%H:%M', time.localtime(t)) if t is not None else '--:--'
              for t in (starts or [None]*len(titles))[:len(titles)]]
     # A conservative 8 pixels per cell at 11px, including inter-program gaps.
@@ -929,9 +933,9 @@ def valid_duration(value):
     return math.isfinite(value) and value > 0
 
 
-def schedule_start_times(start, duration, next_duration=None):
-    following = start + duration if valid_duration(duration) else None
-    third = (following + next_duration if following is not None
+def schedule_start_times(start, duration, next_duration=None, gap=0):
+    following = start + duration + gap if valid_duration(duration) else None
+    third = (following + next_duration + gap if following is not None
              and next_duration is not None and valid_duration(next_duration) else None)
     return [start, following, third]
 
@@ -972,12 +976,17 @@ def movie_cached(path, encoder, probe_source, play_source, cache=None):
     current_start = time.time() - resume_offset
     current_title = title_override or path.stem
     index = playlist_index
-    next_path = playlist[(index+1) % len(playlist)] if len(playlist)>2 else None
-    next_duration = schedule_durations.get(next_path)
+    # A single movie repeats: its next two starts use its current duration
+    # and the same rewind interval that the playback loop actually uses.
+    # No extra probe is needed for a repeated movie or a two-title lineup.
+    single_movie = len(playlist) == 1
+    next_path = playlist[(index+1) % len(playlist)] if len(playlist) > 2 else None
+    next_duration = duration if single_movie else schedule_durations.get(next_path)
+    schedule_gap = rewind_duration if single_movie else 0
     schedule_lock = threading.Lock()
     runtime_stop=threading.Event()
     atomic(title_file,program_line(playlist,index,current_title,
-           schedule_start_times(current_start,duration,next_duration)))
+           schedule_start_times(current_start,duration,next_duration,schedule_gap)))
     if next_path is not None and next_duration is None:
         def schedule_worker():
             try:
@@ -989,7 +998,7 @@ def movie_cached(path, encoder, probe_source, play_source, cache=None):
             with schedule_lock:
                 if not runtime_stop.is_set():
                     atomic(title_file,program_line(playlist,index,current_title,
-                           schedule_start_times(current_start,duration,value)))
+                           schedule_start_times(current_start,duration,value,schedule_gap)))
         threading.Thread(target=schedule_worker,daemon=True).start()
     runtime_thread=None
     if show_runtime:
@@ -1023,9 +1032,8 @@ def rewind(path, duration, encoder):
     atomic(runtime_file,'')
     atomic(rewind_label,'')
     atomic(rewind_stamp,'')
-    total=rewind_secs+1.35
     print('[Prime Lite] << Rewind -> 00:00:00.000 -> Play >',flush=True)
-    pump(transport_rewind(total,duration),encoder)
+    pump(transport_rewind(rewind_duration,duration),encoder)
 
 def run():
     global playlist, playlist_index, resume_offset
