@@ -1,272 +1,220 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-REMOTE_HOST="${WINDEX_HOST:-${CHIMNEYSWEEPER_HOST:-primebook}}"
-REMOTE_USER="${WINDEX_USER:-${CHIMNEYSWEEPER_USER:-mikeb}}"
-SSH_CONFIG="${WINDEX_SSH_CONFIG:-${CHIMNEYSWEEPER_SSH_CONFIG:-/dev/null}}"
-REMOTE_DESKTOP="${WINDEX_DESKTOP:-${CHIMNEYSWEEPER_DESKTOP:-Desktop}}"
-DEST="${WINDEX_DEST:-${CHIMNEYSWEEPER_DEST:-$HOME/cloud/chimneysweeps}}"
-DRY_RUN=0
-
-usage() {
-  cat >&2 <<'EOF_USAGE'
-usage:
-  windex
-  windex --dry-run
-
-Moves sweeps into one flat directory. Screenshots become
-YYYY-MM-DD--HH-MM-SS.ext (24-hour time). Custom names are kept,
-with whitespace replaced by hyphens. Duplicate names get -2, -3, etc.
-Invisible/control characters and replacement symbols are stripped.
-Existing sweep subdirectories are flattened too.
-When the host and user match this machine, transfers run locally.
-
-env:
-  WINDEX_HOST       remote host to clean (default: primebook)
-  WINDEX_USER       remote user (default: mikeb)
-  WINDEX_SSH_CONFIG ssh config for connecting to remote host (default: /dev/null)
-  WINDEX_DESKTOP    remote desktop path under $HOME (default: Desktop)
-  WINDEX_DEST       local destination (default: $HOME/cloud/chimneysweeps)
-EOF_USAGE
-}
-
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    -n|--dry-run)
-      DRY_RUN=1
-      shift
-      ;;
-    -h|--help)
-      usage
-      exit 0
-      ;;
-    *)
-      usage
-      exit 2
-      ;;
-  esac
-done
-
-resolve_path() {
-  # GNU readlink supports -m; macOS readlink does not.
-  if readlink -m "$1" 2>/dev/null; then
-    return 0
-  fi
-  if command -v python3 >/dev/null 2>&1; then
-    python3 -c 'import os, sys; print(os.path.realpath(sys.argv[1]))' "$1"
-  else
-    printf '%s\n' 'Cannot resolve destination: install Python 3 or GNU readlink.' >&2
-    return 1
-  fi
-}
-
-dest_real="$(resolve_path "$DEST")"
-case "$dest_real" in
-  /mnt/cloud|/mnt/cloud/*)
-    expected_dev="$(readlink -f /dev/disk/by-label/cloud 2>/dev/null || true)"
-    mounted_source="$(findmnt -rn --mountpoint /mnt/cloud -o SOURCE 2>/dev/null || true)"
-    mounted_dev="$(readlink -f "$mounted_source" 2>/dev/null || printf '%s' "$mounted_source")"
-    if [[ -z "$expected_dev" || "$mounted_dev" != "$expected_dev" ]]; then
-      cat >&2 <<EOF_DEST
-Refusing to run: WINDEX_DEST resolves under /mnt/cloud,
-but /mnt/cloud is not mounted from /dev/disk/by-label/cloud.
-
-Destination: $DEST
-Resolved:    $dest_real
-Mounted:     ${mounted_source:-none}
-Expected:    ${expected_dev:-/dev/disk/by-label/cloud}
-
-Mount cloud at /mnt/cloud first, or set WINDEX_DEST to a
-different staging path if you intentionally want to write to local storage.
-EOF_DEST
-      exit 1
-    fi
-    ;;
+# Every crew member sweeps its own Desktop to oldbook, without SSHFS.
+HOST="${WINDEX_HOST:-oldbook}"
+USER_NAME="${WINDEX_USER:-mikeb}"
+DESKTOP="${WINDEX_DESKTOP:-$HOME/Desktop}"
+DRY=0
+[[ "$EUID" != 0 ]] || { echo 'Run windex without sudo.' >&2; exit 1; }
+case "${1:-}" in
+  '') ;;
+  -n|--dry-run) DRY=1; shift ;;
+  -h|--help) echo 'usage: windex [--dry-run]'; exit 0 ;;
+  *) echo 'usage: windex [--dry-run]' >&2; exit 2 ;;
 esac
-
-command -v python3 >/dev/null 2>&1 || {
-  printf '%s\n' 'windex requires Python 3.' >&2
-  exit 1
+[[ $# -eq 0 ]] || exit 2
+case "$DESKTOP" in /*) ;; *) DESKTOP="$HOME/$DESKTOP" ;; esac
+REMOTE="$USER_NAME@$HOST"
+LOCAL=0
+if [[ "$(id -un)" == "$USER_NAME" ]]; then
+  case "$HOST" in "$(hostname)"|"$(hostname -s)"|"$(hostname -s).local"|localhost) LOCAL=1 ;; esac
+fi
+run_server() {
+  if [[ "$LOCAL" == 1 ]]; then bash -c "$1"; else ssh "$REMOTE" "$1"; fi
 }
+# Never create a replacement cloud directory if the server path is absent.
+run_server 'test -d "$HOME/cloud" && command -v python3 >/dev/null && command -v rsync >/dev/null' || {
+  echo 'oldbook cloud or required tools unavailable; no Desktop files moved.' >&2; exit 1;
+}
+command -v rsync >/dev/null || { echo 'windex requires rsync.' >&2; exit 1; }
 
-flatten_sweeps() {
-  python3 - "$DEST" "$DRY_RUN" <<'EOF_FLATTEN'
+stage=''
+status=0
+if [[ -d "$DESKTOP" ]]; then
+  if [[ "$DRY" == 0 ]]; then
+    stage="$(run_server 'umask 077; mkdir -p "$HOME/cloud/.windex-staging" && mktemp -d "$HOME/cloud/.windex-staging/run.XXXXXXXX"')"
+    # Require a simple, absolute server path before using it in a remote command.
+    [[ "$stage" =~ ^/[a-zA-Z0-9_./-]+/\.windex-staging/run\.[a-zA-Z0-9]+$ ]] || { echo 'Unexpected staging path; nothing transferred.' >&2; exit 1; }
+    dest="$stage/"
+  else
+    # No creation or deletion in dry-run mode.
+    dest="$(run_server 'printf "%s/cloud/.windex-preview-%s\n" "$HOME" "$$"')/"
+  fi
+  [[ "$LOCAL" == 1 ]] || dest="$REMOTE:$dest"
+  args=(-avh --remove-source-files --exclude=.DS_Store --exclude=.localized --exclude=desktop.ini)
+  # No --partial: incomplete transfers must never be published as finished files.
+  [[ "$DRY" == 0 ]] || args+=(-n --itemize-changes)
+  rsync "${args[@]}" -- "$DESKTOP/" "$dest" || status=$?
+else
+  printf 'Desktop not found: %s; organizing existing cloud files only.\n' "$DESKTOP" >&2
+fi
+
+# All filesystem mutations below run on oldbook's native filesystem.
+# A unique incoming directory avoids collisions between concurrent rsync runs.
+# A server-side advisory lock serializes the final flat-directory publication.
+organize_status=0
+publish_stage="$stage"
+# A failed or disconnected rsync may leave incomplete temporary files. Keep
+# that entire stage for inspection rather than treating it as completed data.
+if [[ "$status" != 0 ]]; then publish_stage=''; fi
+run_server "python3 - '$DRY' '$publish_stage'" <<'PY' || organize_status=$?
 import datetime
 import errno
+import fcntl
 import os
 from pathlib import Path
 import re
+import stat
 import sys
+import tempfile
 import unicodedata
 
-root = Path(sys.argv[1]).absolute()
-dry_run = sys.argv[2] == '1'
-if not root.exists():
-    sys.exit(0)
+cloud = Path.home() / 'cloud'
+root = cloud / 'windex'
+dry = sys.argv[1] == '1'
+stage = Path(sys.argv[2]) if sys.argv[2] else None
+if not cloud.is_dir():
+    sys.exit('Cloud disappeared; incoming files retained.')
+if root.is_symlink():
+    sys.exit('Refusing symlink as windex destination.')
+lock = None
+if not dry:
+    lock = (cloud / '.windex.lock').open('a')
+    fcntl.flock(lock, fcntl.LOCK_EX)
+    root.mkdir(exist_ok=True)
+
+SCREEN = re.compile(r'(?:Screenshot|Screen Shot|Screen shot)[ _-]+(\d{4}-\d{2}-\d{2})[ _-]+(?:at[ _-]+)?(\d{1,2})[.:-](\d{2})[.:-](\d{2})(?:[\s_-]*(AM|PM))?(\.(?:png|jpe?g|heic|tiff?|webp))', re.I)
+CANON = re.compile(r'\d{4}-\d{2}-\d{2}--\d{2}-\d{2}-\d{2}(?:-\d+)?\.(?:png|jpe?g|heic|tiff?|webp)', re.I)
 
 def filename(name):
-    # Normalize odd spaces and strip invisible formatting, invalid filename
-    # bytes, and replacement symbols before recognizing screenshot timestamps.
     name = re.sub(r'\s+', ' ', name)
-    name = ''.join(character for character in name
-                   if not unicodedata.category(character).startswith('C')
-                   and character != '\ufffd')
-    # Recognize generated macOS and Linux screenshot names only.
-    match = re.fullmatch(
-        r'(?:Screenshot|Screen Shot|Screen shot)[ _-]+'
-        r'(\d{4}-\d{2}-\d{2})[ _-]+(?:at[ _-]+)?'
-        r'(\d{1,2})[.:-](\d{2})[.:-](\d{2})'
-        r'(?:[\s_\-\u202f\u00a0]*(AM|PM))?'
-        r'(\.(?:png|jpe?g|heic|tiff?|webp))', name, re.IGNORECASE)
+    name = ''.join(c for c in name if not unicodedata.category(c).startswith('C') and c != '\ufffd')
+    match = SCREEN.fullmatch(name)
     if match:
-        date, hour, minute, second, period, extension = match.groups()
+        date, hour, minute, second, period, ext = match.groups()
         try:
             hour = int(hour)
             if period:
                 if not 1 <= hour <= 12:
-                    raise ValueError('invalid 12-hour time')
+                    raise ValueError('invalid hour')
                 hour = hour % 12 + (12 if period.upper() == 'PM' else 0)
-            stamp = datetime.datetime.fromisoformat(
-                f'{date}T{hour:02}:{minute}:{second}')
-            return stamp.strftime('%Y-%m-%d--%H-%M-%S') + extension
+            stamp = datetime.datetime.fromisoformat(f'{date}T{hour:02}:{minute}:{second}')
+            return stamp.strftime('%Y-%m-%d--%H-%M-%S') + ext
         except ValueError:
             pass
-    cleaned = name.replace(' ', '-')
-    return cleaned if cleaned not in ('', '.', '..') else 'file'
+    name = name.replace(' ', '-')
+    return name if name not in ('', '.', '..') else 'file'
 
-files = []
-directories = []
-for directory, dirs, names in os.walk(root, followlinks=False):
-    parent = Path(directory)
-    # rsync keeps interrupted transfers here; never publish incomplete files.
-    dirs[:] = [name for name in dirs if name != '.rsync-partial']
-    for name in list(dirs):
-        path = parent / name
-        if path.is_symlink():
-            names.append(name)
-            dirs.remove(name)
-    directories.append(parent)
-    files.extend(parent / name for name in names)
-
-# Preserve files already in the top directory before allocating other names.
+files, dirs = [], []
+errors = []
+def collect(base):
+    if not base or not base.is_dir():
+        return
+    def walk_error(error):
+        errors.append(str(error))
+    for directory, subdirs, names in os.walk(base, followlinks=False, onerror=walk_error):
+        p = Path(directory)
+        subdirs[:] = [n for n in subdirs if n not in ('.rsync-partial',)]
+        for n in list(subdirs):
+            if (p / n).is_symlink():
+                names.append(n)
+                subdirs.remove(n)
+        dirs.append(p)
+        files.extend(p / n for n in names)
+collect(root)
+collect(stage)
 files.sort(key=lambda p: (p.parent != root, str(p)))
-reserved = {p.name for p in root.iterdir()}
+
+# Keep zero-byte screenshot remnants from the prior broken implementation,
+# but remove them from the visible flat directory. Never discard their bytes.
+recovery = None
+vacated = set()
 for source in files:
-    name = filename(source.name)
-    target = root / name
-    if source == target:
+    if source.parent != root or not CANON.fullmatch(source.name):
         continue
-    stem, extension = os.path.splitext(name)
-    number = 2
-    while True:
-        while target.name in reserved or os.path.lexists(target):
-            target = root / f'{stem}-{number}{extension}'
+    try:
+        info = source.lstat()
+        if not stat.S_ISREG(info.st_mode) or info.st_size != 0:
+            continue
+        if dry:
+            print(f'Would quarantine empty screenshot: {source.name!r}')
+        else:
+            if recovery is None:
+                recovery = Path(tempfile.mkdtemp(prefix='.windex-recovery-', dir=cloud))
+            source.rename(recovery / source.name)
+            print(f'Quarantined empty screenshot: {source.name!r}')
+        vacated.add(source)
+    except FileNotFoundError:
+        print(f'Skipped vanished entry: {source.name!r}', file=sys.stderr)
+    except OSError as error:
+        errors.append(f'{source}: {error}')
+
+reserved = {p.name for p in root.iterdir() if p not in vacated} if root.is_dir() else set()
+for source in files:
+    if source in vacated:
+        continue
+    try:
+        info = source.lstat()
+        if not (stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode)):
+            errors.append(f'Unsupported file retained: {source}')
+            continue
+        name = filename(source.name)
+        target = root / name
+        if source == target:
+            continue
+        stem, ext = os.path.splitext(name)
+        number = 2
+        while target.name in reserved or (os.path.lexists(target) and target not in vacated):
+            target = root / f'{stem}-{number}{ext}'
             number += 1
-        if dry_run:
-            break
+        # The lock prevents competing Windex processes from taking this name.
+        # Native rename is atomic and preserves the original file and metadata.
+        if not dry:
+            source.rename(target)
+        reserved.add(target.name)
+        print(f'{"Would move" if dry else "Moved"}: {source.name!r} -> {target.name!r}')
+    except FileNotFoundError:
+        print(f'Skipped vanished entry: {source.name!r}', file=sys.stderr)
+    except OSError as error:
+        errors.append(f'{source}: {error}')
+
+if not dry:
+    for directory in sorted(set(dirs), key=lambda p: len(p.parts), reverse=True):
+        if directory == root:
+            continue
         try:
-            # Publish without overwriting; leave source intact on failure.
-            if source.is_symlink():
-                os.symlink(os.readlink(source), target)
-            else:
-                os.link(source, target)
-            source.unlink()
-            break
-        except FileExistsError:
-            reserved.add(target.name)
-    reserved.add(target.name)
-    print(f'{"Would move" if dry_run else "Moved"}: '
-          f'{str(source.relative_to(root))!r} -> {target.name!r}')
+            directory.rmdir()
+        except FileNotFoundError:
+            pass
+        except OSError as error:
+            if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
+                errors.append(f'{directory}: {error}')
+if recovery:
+    print(f'Empty screenshots preserved in {recovery}')
+# Interrupted earlier runs are not touched automatically: an rsync process
+# could still be writing there. Explicitly report them for manual recovery.
+staging = cloud / '.windex-staging'
+if staging.is_dir():
+    pending = sorted(str(p) for p in staging.iterdir() if p != stage)
+    if pending:
+        print('Other staging directories retained (may be active or interrupted):', file=sys.stderr)
+        for p in pending:
+            print('  ' + p, file=sys.stderr)
+if stage and stage.exists():
+    errors.append(f'Incoming files retained at {stage}')
+for error in errors:
+    print(error, file=sys.stderr)
+if errors:
+    sys.exit(1)
+PY
 
-if not dry_run:
-    for directory in sorted(directories, key=lambda p: len(p.parts), reverse=True):
-        if directory != root:
-            try:
-                directory.rmdir()
-            except OSError as error:
-                if error.errno not in (errno.ENOTEMPTY, errno.EEXIST):
-                    raise
-EOF_FLATTEN
-}
-
-local_source=0
-local_host="$(hostname)"
-short_host="$(hostname -s)"
-if [[ "$REMOTE_USER" == "$(id -un)" ]]; then
-  case "$REMOTE_HOST" in
-    "$local_host"|"$short_host"|"$short_host.local"|localhost|127.0.0.1|::1)
-      local_source=1
-      ;;
-  esac
+if [[ "$DRY" == 0 && "$status" == 0 && -d "$DESKTOP" ]]; then
+  find "$DESKTOP" -depth -mindepth 1 -type d -empty -delete
 fi
-
-if [[ "$local_source" -eq 1 ]]; then
-  case "$REMOTE_DESKTOP" in
-    /*) local_desktop="$REMOTE_DESKTOP" ;;
-    *) local_desktop="$HOME/$REMOTE_DESKTOP" ;;
-  esac
-  # Overlapping source/destination directories could sweep the output again.
-  python3 - "$local_desktop" "$DEST" <<'EOF_LOCAL_CHECK'
-import os
-import sys
-source, destination = map(os.path.realpath, sys.argv[1:])
-if os.path.commonpath([source, destination]) in (source, destination):
-    sys.exit('Refusing to sweep overlapping source and destination directories.')
-EOF_LOCAL_CHECK
-  transfer_source="${local_desktop%/}/"
-else
-  transfer_source="$REMOTE_USER@$REMOTE_HOST:${REMOTE_DESKTOP%/}/"
-fi
-
-flatten_sweeps
-
-incoming="$DEST/.chimneysweeper-incoming"
-if [[ -L "$incoming" ]]; then
-  printf '%s\n' 'Refusing to use a symlink as the incoming directory.' >&2
+if [[ "$status" != 0 || "$organize_status" != 0 ]]; then
+  printf 'Windex incomplete (rsync=%s, organizer=%s). Untransferred files remain at source; any staged files stay on oldbook.\n' "$status" "$organize_status" >&2
+  [[ -z "$stage" ]] || printf 'Stage: %s\n' "$stage" >&2
   exit 1
 fi
-if [[ "$DRY_RUN" -eq 0 ]]; then
-  mkdir -p "$incoming"
-fi
-
-rsync_args=(
-  -avh
-  --8-bit-output
-  --ignore-existing
-  --partial
-  --partial-dir=.rsync-partial
-  --remove-source-files
-  --exclude=.DS_Store
-  --exclude=.localized
-  --exclude=desktop.ini
-  -e "ssh -F $SSH_CONFIG"
-)
-
-if [[ "$DRY_RUN" -eq 1 ]]; then
-  rsync_args+=(-n --itemize-changes)
-fi
-
-transfer_status=0
-rsync "${rsync_args[@]}" "$transfer_source" "$incoming/" || transfer_status=$?
-
-# Finish organizing successfully received files even if another transfer failed.
-if [[ "$DRY_RUN" -eq 0 ]]; then
-  flatten_sweeps
-fi
-if [[ "$transfer_status" -ne 0 ]]; then
-  exit "$transfer_status"
-fi
-
-if [[ "$DRY_RUN" -eq 0 ]]; then
-  if [[ "$local_source" -eq 1 ]]; then
-    find "$local_desktop" -depth -mindepth 1 -type d -empty -delete
-    exit 0
-  fi
-  ssh -F "$SSH_CONFIG" "$REMOTE_USER@$REMOTE_HOST" \
-    "WINDEX_DESKTOP=$(printf '%q' "$REMOTE_DESKTOP") bash -s" <<'EOF_REMOTE'
-set -euo pipefail
-
-desktop="$HOME/${WINDEX_DESKTOP#/}"
-find "$desktop" -mindepth 1 -type d -empty -delete
-EOF_REMOTE
-fi
+printf '%s\n' 'Windex done.'
