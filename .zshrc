@@ -55,7 +55,7 @@ if [[ -o interactive && -z "$TMUX" && "$TERM_PROGRAM" != "vscode" ]] &&
   if tmux has-session -t main 2>/dev/null; then
     exec tmux attach-session -t main
   else
-    exec tmux new-session -s main -n Zsh
+    exec tmux new-session -s main
   fi
 fi
 
