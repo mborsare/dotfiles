@@ -1,4 +1,3 @@
-
 # ── Locale & Environment ─────────────────────────────────────────────────────
 export LANG=en_US.UTF-8
 export LC_ALL=en_US.UTF-8
@@ -47,16 +46,12 @@ elif [[ "$OSTYPE" == linux* ]]; then
 fi
 
 # ── Tmux Auto-Attach ─────────────────────────────────────────────────────────
+# Use one authoritative config across macOS and Linux.
 # Attach to main if present; otherwise create it.
-# Never start nested sessions, and don't fail when tmux is absent.
-
-if [[ -o interactive && -z "$TMUX" && "$TERM_PROGRAM" != "vscode" ]] &&
+# Never start nested sessions or interfere with VS Code or non-TTY shells.
+if [[ -o interactive && -z "$TMUX" && "$TERM_PROGRAM" != "vscode" && -t 0 && -t 1 ]] &&
    command -v tmux >/dev/null 2>&1; then
-  if tmux has-session -t main 2>/dev/null; then
-    exec tmux attach-session -t main
-  else
-    exec tmux new-session -s main
-  fi
+  exec tmux -f "$HOME/.tmux.conf" new-session -A -s main
 fi
 
 # ── Per-Pane Background ──────────────────────────────────────────────────────
