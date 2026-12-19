@@ -69,9 +69,9 @@ while (( $# )); do
       echo '  Channels show >Current  /Next //After that during playback.'
       echo '  SOURCE_CACHE_MIB=0 direct source reads (default); set 1536 for optional RAM cache.'
       echo '  SOURCE_WARM_MIB=16, SOURCE_WARM_SECONDS=8: bounded initial cushion.'
-      echo '  --ntsc  Lean CRT simulation: alternating fields and phosphor decay.'
-      echo '          Fine phosphor grid; prefers hardware H.264 encoding.'
-      echo '          Keeps aspect ratio and output size; displays fields at 59.94 fps.'
+      echo '  --ntsc  Lightweight SD softness, faint static scanlines, and light film grain.'
+      echo '          Keeps aspect ratio, output size, and normal frame rate.'
+      echo '          Prefers hardware H.264 encoding.'
       echo '  --analog  Add VHS softness, color bleed, grain, scanlines, and tracking errors.'
       echo '  --tape-wear  Start clean; build snow, tracking tears, and wild color shifts.'
       echo '               Damage increases after every completed play.'
@@ -180,8 +180,8 @@ title_override = os.environ['NOW_PLAYING_TITLE']
 show_runtime = os.environ['SHOW_RUNTIME'] == '1'
 analog = os.environ['ANALOG'] == '1'
 ntsc = os.environ['NTSC'] == '1'
-display_fps = '60000/1001' if ntsc else str(fps)
-display_gop = 120 if ntsc else fps * 2
+display_fps = str(fps)
+display_gop = fps * 2
 tape_wear = os.environ['TAPE_WEAR'] == '1'
 source_cache_mib = int(os.environ.get('SOURCE_CACHE_MIB', '0'))
 source_warm_mib = int(os.environ.get('SOURCE_WARM_MIB', '16'))
@@ -279,60 +279,21 @@ def draw(file, fontsize, x, y, box=True, font_override=None):
     b = ':box=1:boxcolor=black@0.55:boxborderw=3' if box else ''
     return f"drawtext={f}textfile='{esc(file)}':reload=1:x={x}:y={y}:fontsize={fontsize}:fontcolor=white{b}"
 
-def ntsc_scan_filter(sd_w, sd_h):
-    # One 8-bit sample per field, instead of four 16-bit beam samples.
-    # A cached two-field raster mask excites alternate lines; persistence
-    # carries the previous field into the next. Sweep detail is integrated
-    # into each field to keep the live filter at 59.94 Hz, not 239.76 Hz.
-    field_rate = '60000/1001'
-    # Approximate the former 12 ms linear-light decay in gamma-coded RGB.
-    decay = math.exp(-(1001 / 60000) / (0.012 * 2.2))
-    active = 'eq(mod(Y,2),mod(N,2))'
-    mask = ':'.join(f"{c}='255*({active})'" for c in 'rgb')
-    return (
-        f'format=gbrp,fps={field_rate}[ntsc_excitation];'
-        f'nullsrc=size=2x{sd_h}:rate={field_rate},trim=end_frame=2,'
-        f'format=gbrp,geq={mask},scale={sd_w}:{sd_h}:flags=neighbor,'
-        'loop=loop=-1:size=2:start=0,'
-        f'setpts=N/({field_rate}*TB)[ntsc_scan_mask];'
-        '[ntsc_excitation][ntsc_scan_mask]blend=all_mode=multiply:shortest=1,'
-        f'lagfun=decay={decay:.10f}')
-
 def ntsc_filter():
-    # An SD signal through a CRT approximation, including the phosphor screen.
-    # Sample at SD detail, soften chroma more than luma, then reconstruct with
-    # smooth interpolation. Anamorphic sampling preserves the output aspect.
-    # Simulate the raster at SD resolution before reconstructing the screen.
+    # Keep the CRT impression at the normal output rate, with no extra field
+    # streams, per-pixel RGB masks, or frame-history processing.
     sd_w, sd_h = min(w, 640), min(h, 480)
-    signal = ','.join((
+    return ','.join((
         f'scale={sd_w}:{sd_h}:flags=area',
         'setsar=1',
-        'gblur=sigma=0.28',
-        'gblur=sigma=1.15:sigmaV=0.25:planes=6',
-        'chromashift=cbh=1:crh=1',
-        'eq=contrast=1.035:brightness=0.004:saturation=1.04',
-        ntsc_scan_filter(sd_w, sd_h),
+        'gblur=sigma=0.8:sigmaV=0.25:planes=6',
         f'scale={w}:{h}:flags=bilinear',
         'setsar=1',
-        'format=gbrp'))
-    # Quarter-size phosphors with dark gutters, staggered on alternate rows.
-    # Area-sample one complete repeating tile so subpixel cells blend cleanly.
-    # Compute the static mask once; only one multiply runs per video frame.
-    cell_x = 'mod(X+3*mod(floor(Y/6),2),9)'
-    gap = f'gt(mod({cell_x},3),1)+eq(mod(Y,6),5)'
-    mask = ':'.join(
-        f"{channel}='if({gap},120,if(eq(floor({cell_x}/3),{index}),255,180))'"
-        for index, channel in enumerate('rgb'))
-    repeat = ':'.join(
-        f"{channel}='{channel}(mod(X,9),mod(Y,3))'"
-        for channel in 'rgb')
-    return (signal + '[ntsc_lit];'
-            'nullsrc=size=36x12:rate=60000/1001,trim=end_frame=1,format=gbrp,'
-            f'geq={mask},scale=9:3:flags=area,pad={max(w,9)}:{max(h,3)}:0:0,'
-            f'geq={repeat},crop={w}:{h}:0:0,'
-            'loop=loop=-1:size=1:start=0,setpts=N/(60000/1001*TB)[ntsc_phosphors];'
-            '[ntsc_lit][ntsc_phosphors]blend=all_mode=multiply:shortest=1,'
-            'format=yuv420p')
+        'format=yuv420p',
+        'drawgrid=width=iw:height=3:thickness=1:color=black@0.06',
+        # Luma only: fine changing texture without colored speckles.
+        'noise=c0s=2:c0f=t+u'))
+
 
 def analog_filter(strength=1.0, reactive=False):
     # --analog applies this after overlays; --tape-wear applies it to the source.
