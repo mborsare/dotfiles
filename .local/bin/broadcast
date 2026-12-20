@@ -8,15 +8,17 @@ BIND_ADDR="${BIND_ADDR:-127.0.0.1}"
 ROOT_HLS_DIR="${ROOT_HLS_DIR:-$HOME/mnt/cloud/broadcast-hls}"
 MEDIA_PATH="${DEFAULT_MEDIA_DIR:-.}"
 LOGO_PATH="${LOGO_PATH:-$HOME/.local/share/broadcast/mike-logo.png}"
-DEFAULT_SIZE="${DEFAULT_SIZE:-1280:720}"
-# Movies and most animation are 24 fps. Override with OUTPUT_FPS=30 if needed.
-OUTPUT_FPS="${OUTPUT_FPS:-24}"
+DEFAULT_SIZE="${DEFAULT_SIZE:-1920:1080}"
+# Preserve movie timestamps, including fractional and variable frame rates.
+# An explicit OUTPUT_FPS=24 (or another integer) still requests normalization.
+OUTPUT_FPS="${OUTPUT_FPS:-source}"
 # Prefer hardware encoding; keep the software fallback cheap.
 VIDEO_ENCODER="${VIDEO_ENCODER:-auto}"
 VIDEO_PRESET="${VIDEO_PRESET:-ultrafast}"
-VIDEO_BITRATE="${VIDEO_BITRATE:-2000k}"
-VIDEO_MAXRATE="${VIDEO_MAXRATE:-2600k}"
-VIDEO_BUFSIZE="${VIDEO_BUFSIZE:-5200k}"
+VIDEO_BITRATE="${VIDEO_BITRATE:-8000k}"
+VIDEO_MAXRATE="${VIDEO_MAXRATE:-12000k}"
+VIDEO_BUFSIZE="${VIDEO_BUFSIZE:-24000k}"
+FILM_CLEANUP="${FILM_CLEANUP:-0}"
 REWIND_SECONDS="${REWIND_SECONDS:-10}"
 FFMPEG="${FFMPEG:-ffmpeg}"
 FFPROBE="${FFPROBE:-ffprobe}"
@@ -65,7 +67,8 @@ while (( $# )); do
       echo '               A file in movies/ or the movies/ directory uses movies.'
       echo '  Default ports: Prime 8090, beepbeep 8091, then 8092 upward per new slug.'
       echo '  --port PORT  Override the automatic HTTP port.'
-      echo '  Default: 1280x720 @ 24fps, hardware H.264 when available, capped 2.6 Mbps video.'
+      echo '  Default: 1920x1080, source frame timing, 8 Mbps video (12 Mbps peak).'
+      echo '  OUTPUT_FPS=24 forces a fixed rate; default source preserves each movie timing.'
       echo '  Software fallback: libx264 ultrafast. Override with VIDEO_ENCODER=libx264.'
       echo 'One persistent HLS encoder. Movies and rewind feed a single MPEG-TS pipe.'
       echo '  Channels show >Current  /Next //After that during playback.'
@@ -75,7 +78,7 @@ while (( $# )); do
       echo '          Keeps aspect ratio, output size, and normal frame rate.'
       echo '          Prefers hardware H.264 encoding.'
       echo '  --film  Lightweight 35mm-inspired tone, restrained color, and fine moving grain.'
-      echo '          Strong deblocking and noise reduction smooth compressed sources.'
+      echo '          Preserves source detail; FILM_CLEANUP=1 enables strong deblocking/denoising.'
       echo '          Old projection: reel-change cues; steady framing and exposure.'
       echo '          Very faint static scanlines for a soft cable-TV texture.'
       echo '          Simulates 20-minute reels; FILE.mp4.reels.json can supply actual changes.'
@@ -125,7 +128,7 @@ fi
 export STREAM_SLUG PORT BIND_ADDR ROOT_HLS_DIR MEDIA_PATH LOGO_PATH DEFAULT_SIZE OUTPUT_FPS
 export VIDEO_ENCODER VIDEO_PRESET VIDEO_BITRATE VIDEO_MAXRATE VIDEO_BUFSIZE
 export REWIND_SECONDS FFMPEG FFPROBE COMIC_SHANNS_FONT
-export SHOW_RUNTIME NOW_PLAYING_TITLE ANALOG NTSC FILM TAPE_WEAR
+export SHOW_RUNTIME NOW_PLAYING_TITLE ANALOG NTSC FILM FILM_CLEANUP TAPE_WEAR
 export START_FILE START_AT
 
 # Continuous Controller
@@ -179,7 +182,8 @@ def parse_start_at(value):
 initial_offset = parse_start_at(os.environ['START_AT'])
 logo = Path(os.environ['LOGO_PATH']).expanduser()
 w, h = [int(x) for x in os.environ['DEFAULT_SIZE'].split(':')]
-fps = int(os.environ['OUTPUT_FPS'])
+source_fps = os.environ['OUTPUT_FPS'] in ('source', 'auto')
+fps = 24 if source_fps else int(os.environ['OUTPUT_FPS'])
 video_preset = os.environ['VIDEO_PRESET']
 video_encoder = os.environ['VIDEO_ENCODER']
 video_bitrate = os.environ['VIDEO_BITRATE']
@@ -195,8 +199,11 @@ show_runtime = os.environ['SHOW_RUNTIME'] == '1'
 analog = os.environ['ANALOG'] == '1'
 ntsc = os.environ['NTSC'] == '1'
 film = os.environ['FILM'] == '1'
-display_fps = str(fps)
-display_gop = fps * 2
+film_cleanup = os.environ['FILM_CLEANUP'] == '1'
+display_fps = 'source timing' if source_fps else f'{fps}fps'
+display_gop = 240 if source_fps else fps * 2
+frame_timing = (['-fps_mode:v', 'passthrough', '-enc_time_base:v', '1:90000']
+                if source_fps else [])
 tape_wear = os.environ['TAPE_WEAR'] == '1'
 source_cache_mib = int(os.environ.get('SOURCE_CACHE_MIB', '0'))
 source_warm_mib = int(os.environ.get('SOURCE_WARM_MIB', '16'))
@@ -234,7 +241,7 @@ if video_encoder == 'auto':
         try:
             check = subprocess.run(
                 [ffmpeg, '-nostdin', '-v', 'error', '-f', 'lavfi', '-i',
-                 f'color=size={w}x{h}:rate={display_fps}', '-frames:v', '1',
+                 f'color=size={w}x{h}:rate={fps}', '-frames:v', '1',
                  '-c:v', 'h264_videotoolbox', '-b:v', video_bitrate,
                  '-realtime', '1', '-prio_speed', '1', '-f', 'null', '-'],
                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, timeout=10)
@@ -313,16 +320,15 @@ def ntsc_filter():
 def film_filter():
     # A small YUV lookup table handles tone and color without RGB conversion,
     # extra frame streams, or blur passes. Preserve resolution and cadence.
-    # Strong block-edge cleanup and spatial/temporal denoising trade some fine
-    # source texture for a smoother image. Run before grading and fresh grain.
+    # Cleanup is opt-in: clean sources should not lose detail to denoising.
     # Assume the same limited-range SDR signal used by the HLS encoder.
     # A gentle S curve deepens low mids, rounds highlights, and reserves white
     # headroom. Chroma scaling keeps neutral grays neutral.
     tone = ('st(0,clip((val-16)/219,0,1));'
             '16+216*(0.70*ld(0)+0.30*ld(0)*ld(0)*(3-2*ld(0)))')
-    return ('deblock=filter=strong:block=8:alpha=0.12:beta=0.08:gamma=0.06:delta=0.06,'
-            'hqdn3d=6:4.5:8:6,'
-            f"lutyuv=y='{tone}':u='128+(val-128)*0.96':v='128+(val-128)*0.98',"
+    cleanup = ('deblock=filter=strong:block=8:alpha=0.12:beta=0.08:gamma=0.06:delta=0.06,'
+               'hqdn3d=6:4.5:8:6,' if film_cleanup else '')
+    return (cleanup + f"lutyuv=y='{tone}':u='128+(val-128)*0.96':v='128+(val-128)*0.98',"
             'drawgrid=width=iw:height=3:thickness=1:color=black@0.02,'
             'noise=c0s=2:c0f=t+u')
 
@@ -366,16 +372,15 @@ def film_reel_frames(path, duration):
 def film_cue_filter(boundaries, offset=0):
     # ISO 4241:1978 section 3: 4 cue frames, 168 clear, 4 cue, 24 clear.
     # Half-open windows: motor [end-200,end-196), change [end-28,end-24).
-    # Work in a virtual 24 fps print clock, sampled at the configured output
-    # rate. At 24 fps each mark is exactly four output frames; at other rates
-    # the duration remains 1/6 second within one output frame of quantization.
+    # Work in a virtual 24 fps print clock and compare media timestamps,
+    # preserving the cue duration with fractional or variable source timing.
     windows = []
     for end in boundaries:
         for distance in (200, 28):
-            first = math.ceil(((end - distance) / 24 - offset) * fps - 1e-6)
-            last = math.ceil(((end - distance + 4) / 24 - offset) * fps - 1e-6)
+            first = (end - distance) / 24 - offset
+            last = (end - distance + 4) / 24 - offset
             if last > 0:
-                windows.append(f'gte(n,{max(0,first)})*lt(n,{last})')
+                windows.append(f'gte(t,{max(0,first)-1e-7:.9f})*lt(t,{last-1e-7:.9f})')
     if not windows:
         return ''
     # Draw a feathered, irregular cue on a tiny branch, independent of fonts.
@@ -834,11 +839,16 @@ def quote_worker():
 
 # Pre-normalize each program to identical MPEG-TS transport parameters.
 # One HLS encoder reads the concatenated bytes without closing stdin.
-# Film cleanup should not immediately acquire another layer of coarse blocks.
-transport_video = ['-c:v','mpeg2video','-threads','2','-q:v','2' if film else '4','-g',str(2*fps),
-                   '-pix_fmt','yuv420p']
+# Fine-timebase H.264 transport avoids MPEG-2's restricted frame rates and
+# coarse intermediate blocks. Keep this local pipe near-transparent; the
+# persistent encoder controls the bandwidth of the published HLS stream.
+transport_video = (['-c:v','libx264','-preset','ultrafast','-tune','zerolatency',
+                    '-threads','2','-crf','14','-g','240','-sc_threshold','0',
+                    *frame_timing,'-pix_fmt','yuv420p'] if source_fps else
+                   ['-c:v','mpeg2video','-threads','2','-q:v','2' if film else '4',
+                    '-g',str(2*fps),'-pix_fmt','yuv420p'])
 transport_audio = ['-c:a','mp2','-b:a','128k','-ar','48000','-ac','2']
-transport_output = ['-f','mpegts','-mpegts_flags','+resend_headers','pipe:1']
+transport_output = ['-f','mpegts','-mpegts_flags','+resend_headers+initial_discontinuity','pipe:1']
 
 def transport_movie(path, offset=0, source=None, has_audio=None, duration=0):
     if source is None: source=path
@@ -848,7 +858,7 @@ def transport_movie(path, offset=0, source=None, has_audio=None, duration=0):
     cmd+=['-re','-i',str(source)]
     if not has_audio:
         cmd+=['-re','-f','lavfi','-i','anullsrc=r=48000:cl=stereo']
-    vf=(f'fps={fps},scale={w}:{h}:force_original_aspect_ratio=decrease:'
+    vf=('' if source_fps else f'fps={fps},') + (f'scale={w}:{h}:force_original_aspect_ratio=decrease:'
         'force_divisible_by=2,setsar=1,format=yuv420p')
     if film:
         boundaries = film_reel_frames(path, duration)
@@ -1133,11 +1143,11 @@ def run():
     thread.start()
     # Keep the demuxer's shared A/V timeline across transport boundaries.
     # Independent frame/sample counters accumulate gaps into permanent drift.
-    graph=f'[0:v]fps={fps},format=yuv420p'
+    graph='[0:v]' + ('' if source_fps else f'fps={fps},') + 'format=yuv420p'
     graph += '[base];'
     if logo.is_file():
         # Pipe input is source 0; image 1 is a static, endlessly looped overlay.
-        graph+='[1:v]scale=55:-1,format=rgba[logo];[base][logo]overlay=24:H-h-58:shortest=0[decorated];'
+        graph+='[1:v]scale=55:-1,format=rgba[logo];[base][logo]overlay=24:H-h-58:shortest=1[decorated];'
         inputs=['-loop','1','-framerate',str(fps),'-i',str(logo)]
     else:
         graph+='[base]null[decorated];'
@@ -1183,7 +1193,9 @@ def run():
          '-af','aresample=48000:async=1000:first_pts=0',
          '-c:v',video_encoder,*encoder_options,'-profile:v','main',
          '-b:v',video_bitrate,'-maxrate',video_maxrate,'-bufsize',video_bufsize,
-         '-g',str(display_gop),'-keyint_min',str(display_gop),
+         *frame_timing,
+         '-g',str(display_gop),'-keyint_min','1' if source_fps else str(display_gop),
+         '-force_key_frames','expr:gte(t,n_forced*2)',
          '-pix_fmt','yuv420p',
          '-c:a','aac','-b:a','96k','-ar','48000','-ac','2',
          # Keep two minutes in the playlist, plus 30 retired segments for late clients.
@@ -1197,7 +1209,7 @@ def run():
     print(f'[Prime Lite] http://{bind}:{port}/{slug}/index.m3u8',flush=True)
     print(f'[Prime Lite] Font: {font or "FFmpeg default"}',flush=True)
     print(f'[Prime Lite] Continuous HLS encoder: PID {encoder.pid}',flush=True)
-    print(f'[Prime Lite] Video: {w}x{h} @ {display_fps}fps, {video_bitrate}, max {video_maxrate}, encoder {video_encoder}'
+    print(f'[Prime Lite] Video: {w}x{h} @ {display_fps}, {video_bitrate}, max {video_maxrate}, encoder {video_encoder}'
           + (f', preset {video_preset}' if video_encoder == 'libx264' else ''),flush=True)
     print(f'[Prime Lite] Encoder speed log: {progress_path}',flush=True)
     print(f'[Prime Lite] Log: {log_path}',flush=True)
