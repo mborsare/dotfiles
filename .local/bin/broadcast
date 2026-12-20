@@ -24,6 +24,7 @@ COMIC_SHANNS_FONT="${COMIC_SHANNS_FONT:-}"
 SHOW_RUNTIME=1
 ANALOG=0
 NTSC=0
+FILM=0
 TAPE_WEAR=0
 NOW_PLAYING_TITLE=""
 START_FILE=""
@@ -48,12 +49,13 @@ while (( $# )); do
       START_AT="$2"; shift 2 ;;
     --analog) ANALOG=1; shift ;;
     --ntsc) NTSC=1; shift ;;
+    --film) FILM=1; shift ;;
     --tape-wear) TAPE_WEAR=1; shift ;;
     --now-playing)
       (( $# >= 2 )) || { echo '--now-playing needs a title' >&2; exit 2; }
       NOW_PLAYING_TITLE="$2"; shift 2 ;;
     --help|-h)
-      echo 'usage: broadcast [MOVIE_OR_DIRECTORY] [--start-file FILE] [--start-at TIME] [--slug NAME] [--port PORT] [--runtime] [--ntsc] [--analog] [--tape-wear] [--now-playing TITLE]'
+      echo 'usage: broadcast [MOVIE_OR_DIRECTORY] [--start-file FILE] [--start-at TIME] [--slug NAME] [--port PORT] [--runtime] [--ntsc | --film] [--analog] [--tape-wear] [--now-playing TITLE]'
       echo '  --start-file FILE  Play this file first, then the shuffled directory lineup.'
       echo '                     Accepts a path or a filename relative to the media directory.'
       echo '  --start-at TIME    Initial playhead: seconds, 99m, 1.5h, MM:SS, or HH:MM:SS.'
@@ -72,6 +74,9 @@ while (( $# )); do
       echo '  --ntsc  Lightweight SD softness, faint static scanlines, and light film grain.'
       echo '          Keeps aspect ratio, output size, and normal frame rate.'
       echo '          Prefers hardware H.264 encoding.'
+      echo '  --film  Lightweight 35mm-inspired tone, restrained color, and fine moving grain.'
+      echo '          Keeps resolution and frame rate; applied before titles and logo.'
+      echo '          Choose either --film or --ntsc.'
       echo '  --analog  Add VHS softness, color bleed, grain, scanlines, and tracking errors.'
       echo '  --tape-wear  Start clean; build snow, tracking tears, and wild color shifts.'
       echo '               Damage increases after every completed play.'
@@ -84,6 +89,10 @@ while (( $# )); do
        MEDIA_PATH="$1"; media_set=1; shift ;;
   esac
 done
+if (( FILM && NTSC )); then
+  echo 'Choose either --film or --ntsc.' >&2
+  exit 2
+fi
 [[ -e "$MEDIA_PATH" ]] || { echo "Missing media: $MEDIA_PATH" >&2; exit 1; }
 if [[ -z "$STREAM_SLUG" ]]; then
   if [[ -d "$MEDIA_PATH" ]]; then
@@ -111,7 +120,7 @@ fi
 export STREAM_SLUG PORT BIND_ADDR ROOT_HLS_DIR MEDIA_PATH LOGO_PATH DEFAULT_SIZE OUTPUT_FPS
 export VIDEO_ENCODER VIDEO_PRESET VIDEO_BITRATE VIDEO_MAXRATE VIDEO_BUFSIZE
 export REWIND_SECONDS FFMPEG FFPROBE COMIC_SHANNS_FONT
-export SHOW_RUNTIME NOW_PLAYING_TITLE ANALOG NTSC TAPE_WEAR
+export SHOW_RUNTIME NOW_PLAYING_TITLE ANALOG NTSC FILM TAPE_WEAR
 export START_FILE START_AT
 
 # Continuous Controller
@@ -180,6 +189,7 @@ title_override = os.environ['NOW_PLAYING_TITLE']
 show_runtime = os.environ['SHOW_RUNTIME'] == '1'
 analog = os.environ['ANALOG'] == '1'
 ntsc = os.environ['NTSC'] == '1'
+film = os.environ['FILM'] == '1'
 display_fps = str(fps)
 display_gop = fps * 2
 tape_wear = os.environ['TAPE_WEAR'] == '1'
@@ -293,6 +303,18 @@ def ntsc_filter():
         'drawgrid=width=iw:height=3:thickness=1:color=black@0.06',
         # Luma only: fine changing texture without colored speckles.
         'noise=c0s=2:c0f=t+u'))
+
+
+def film_filter():
+    # A small YUV lookup table handles tone and color without RGB conversion,
+    # extra frame streams, or blur passes. Preserve source detail and cadence.
+    # Assume the same limited-range SDR signal used by the HLS encoder.
+    # A gentle S curve deepens low mids, rounds highlights, and reserves white
+    # headroom. Chroma scaling keeps neutral grays neutral.
+    tone = ('st(0,clip((val-16)/219,0,1));'
+            '16+216*(0.70*ld(0)+0.30*ld(0)*ld(0)*(3-2*ld(0)))')
+    return (f"lutyuv=y='{tone}':u='128+(val-128)*0.96':v='128+(val-128)*0.98',"
+            'noise=c0s=3:c0f=t+u')
 
 
 def analog_filter(strength=1.0, reactive=False):
@@ -1016,7 +1038,10 @@ def run():
     thread.start()
     # Keep the demuxer's shared A/V timeline across transport boundaries.
     # Independent frame/sample counters accumulate gaps into permanent drift.
-    graph=f'[0:v]fps={fps},format=yuv420p[base];'
+    graph=f'[0:v]fps={fps},format=yuv420p'
+    if film:
+        graph += ',' + film_filter()
+    graph += '[base];'
     if logo.is_file():
         # Pipe input is source 0; image 1 is a static, endlessly looped overlay.
         graph+='[1:v]scale=55:-1,format=rgba[logo];[base][logo]overlay=24:H-h-58:shortest=0[decorated];'
