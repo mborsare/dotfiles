@@ -320,9 +320,9 @@ def film_filter():
     tone = ('st(0,clip((val-16)/219,0,1));'
             '16+216*(0.70*ld(0)+0.30*ld(0)*ld(0)*(3-2*ld(0)))')
     return ('deblock=filter=strong:block=8:alpha=0.12:beta=0.08:gamma=0.06:delta=0.06,'
-            'hqdn3d=4:3:6:4.5,'
+            'hqdn3d=6:4.5:8:6,'
             f"lutyuv=y='{tone}':u='128+(val-128)*0.96':v='128+(val-128)*0.98',"
-            'noise=c0s=3:c0f=t+u')
+            'noise=c0s=2:c0f=t+u')
 
 
 def film_reel_frames(path, duration):
@@ -376,13 +376,19 @@ def film_cue_filter(boundaries, offset=0):
                 windows.append(f'gte(n,{max(0,first)})*lt(n,{last})')
     if not windows:
         return ''
-    # A small dark circular lab cue with a pale rim, inside the picture area.
-    # Render after cleanup and before gate weave; never on titles or black bars.
+    # Draw a real circular mark on a tiny cropped branch, independent of fonts.
+    # Increase area 4.3x (330% more) relative to the old 3.5%-height cue.
+    # Only the small mark uses per-pixel math; the picture stays in YUV.
     enable = '+'.join(windows)
-    return ("drawtext=font=sans-serif:text='●':fontsize=h*0.035:"
-            "fontcolor=black@0.675:borderw=1:bordercolor=white@0.3375:"
-            "x=w-tw-w*0.055:y=h*0.065:"
-            f"enable='{enable}'")
+    radius = 'hypot(X-(W-1)/2,Y-(H-1)/2)'
+    return ('split[film_cue_picture][film_cue_sample];'
+            "[film_cue_sample]crop=w='max(4,2*floor(ih*0.035*sqrt(4.3)/2))':h=ow:x=0:y=0,"
+            'format=yuva444p,'
+            f"geq=lum='if(lt({radius},W*0.31),225,16)':cb=128:cr=128:"
+            f"a='255*clip(W*0.48-({radius}),0,1)'[film_cue_mark];"
+            '[film_cue_picture][film_cue_mark]'
+            "overlay=x='main_w-overlay_w-main_h*0.055':y='main_h*0.065':"
+            f"enable='{enable}':format=yuv420")
 
 
 def film_projection_filter(boundaries, offset=0):
@@ -392,8 +398,11 @@ def film_projection_filter(boundaries, offset=0):
     # shutter frames: a real projector interrupts light within a film frame.
     layers.extend((
         'pad=iw+4:ih+4:2:2:color=black',
-        "crop=iw-4:ih-4:x='2+round(0.75*sin(n*1.7))':y='2+round(0.75*sin(n*2.3))':exact=1",
-        "eq=brightness='0.00225*sin(2*PI*n*0.173)+0.0015*sin(2*PI*n*0.413)':eval=frame"))
+        # Integer crop offsets cannot express half a pixel. Halve the weave
+        # duty instead, retaining sparse one-pixel shifts rather than disabling it.
+        "crop=iw-4:ih-4:x='2+round(0.75*sin(n*1.7))*gte(abs(sin(n*1.7)),0.91)':"
+        "y='2+round(0.75*sin(n*2.3))*gte(abs(sin(n*2.3)),0.91)':exact=1",
+        "eq=brightness='0.001125*sin(2*PI*n*0.173)+0.00075*sin(2*PI*n*0.413)':eval=frame"))
     return ','.join(layers)
 
 
@@ -825,7 +834,8 @@ def quote_worker():
 
 # Pre-normalize each program to identical MPEG-TS transport parameters.
 # One HLS encoder reads the concatenated bytes without closing stdin.
-transport_video = ['-c:v','mpeg2video','-threads','2','-q:v','4','-g',str(2*fps),
+# Film cleanup should not immediately acquire another layer of coarse blocks.
+transport_video = ['-c:v','mpeg2video','-threads','2','-q:v','2' if film else '4','-g',str(2*fps),
                    '-pix_fmt','yuv420p']
 transport_audio = ['-c:a','mp2','-b:a','128k','-ar','48000','-ac','2']
 transport_output = ['-f','mpegts','-mpegts_flags','+resend_headers','pipe:1']
