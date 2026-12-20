@@ -76,7 +76,7 @@ while (( $# )); do
       echo '          Prefers hardware H.264 encoding.'
       echo '  --film  Lightweight 35mm-inspired tone, restrained color, and fine moving grain.'
       echo '          Strong deblocking and noise reduction smooth compressed sources.'
-      echo '          Old projection: slight gate weave, lamp flutter, and reel-change cues.'
+      echo '          Old projection: slight gate weave and reel-change cues.'
       echo '          Simulates 20-minute reels; FILE.mp4.reels.json can supply actual changes.'
       echo '          Reel map: {"changeovers_seconds":[1198,2395]}; 24 fps film timing.'
       echo '          Keeps resolution and frame rate; applied before titles and logo.'
@@ -376,16 +376,21 @@ def film_cue_filter(boundaries, offset=0):
                 windows.append(f'gte(n,{max(0,first)})*lt(n,{last})')
     if not windows:
         return ''
-    # Draw a real circular mark on a tiny cropped branch, independent of fonts.
-    # Increase area 4.3x (330% more) relative to the old 3.5%-height cue.
+    # Draw a feathered, irregular cue on a tiny branch, independent of fonts.
+    # Diameter is 50% larger than the previous cue; the center stays transparent
+    # instead of painting a solid white disk over the image.
     # Only the small mark uses per-pixel math; the picture stays in YUV.
     enable = '+'.join(windows)
-    radius = 'hypot(X-(W-1)/2,Y-(H-1)/2)'
+    angle = 'atan2(Y-(H-1)/2,X-(W-1)/2)'
+    radius = (f'(hypot((X-(W-1)/2)*1.035,(Y-(H-1)/2)*0.965)'
+              f'+W*(0.012*sin(3*({angle}))+0.007*sin(7*({angle}))))')
     return ('split[film_cue_picture][film_cue_sample];'
-            "[film_cue_sample]crop=w='max(4,2*floor(ih*0.035*sqrt(4.3)/2))':h=ow:x=0:y=0,"
+            "[film_cue_sample]crop=w='max(4,2*floor(ih*0.035*sqrt(4.3)*1.5/2))':h=ow:x=0:y=0,"
             'format=yuva444p,'
-            f"geq=lum='if(lt({radius},W*0.31),225,16)':cb=128:cr=128:"
-            f"a='255*clip(W*0.48-({radius}),0,1)'[film_cue_mark];"
+            "geq=lum=24:cb=128:cr=128:"
+            f"a='205*clip((W*0.46-({radius}))/(W*0.025),0,1)*"
+            f"clip((({radius})-W*0.35)/(W*0.04),0,1)*"
+            f"(0.85+0.15*sin(5*({angle})))'[film_cue_mark];"
             '[film_cue_picture][film_cue_mark]'
             "overlay=x='main_w-overlay_w-main_h*0.055':y='main_h*0.065':"
             f"enable='{enable}':format=yuv420")
@@ -394,15 +399,13 @@ def film_cue_filter(boundaries, offset=0):
 def film_projection_filter(boundaries, offset=0):
     cue = film_cue_filter(boundaries, offset)
     layers = [cue] if cue else []
-    # Tiny frame registration errors and lamp-output variation. No fake black
-    # shutter frames: a real projector interrupts light within a film frame.
+    # Tiny frame registration errors only. Keep exposure completely steady.
     layers.extend((
         'pad=iw+4:ih+4:2:2:color=black',
         # Integer crop offsets cannot express half a pixel. Halve the weave
         # duty instead, retaining sparse one-pixel shifts rather than disabling it.
         "crop=iw-4:ih-4:x='2+round(0.75*sin(n*1.7))*gte(abs(sin(n*1.7)),0.91)':"
-        "y='2+round(0.75*sin(n*2.3))*gte(abs(sin(n*2.3)),0.91)':exact=1",
-        "eq=brightness='0.001125*sin(2*PI*n*0.173)+0.00075*sin(2*PI*n*0.413)':eval=frame"))
+        "y='2+round(0.75*sin(n*2.3))*gte(abs(sin(n*2.3)),0.91)':exact=1"))
     return ','.join(layers)
 
 
