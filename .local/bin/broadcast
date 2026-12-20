@@ -380,7 +380,7 @@ def film_cue_filter(boundaries, offset=0):
     # Render after cleanup and before gate weave; never on titles or black bars.
     enable = '+'.join(windows)
     return ("drawtext=font=sans-serif:text='●':fontsize=h*0.035:"
-            "fontcolor=black@0.9:borderw=1:bordercolor=white@0.45:"
+            "fontcolor=black@0.675:borderw=1:bordercolor=white@0.3375:"
             "x=w-tw-w*0.055:y=h*0.065:"
             f"enable='{enable}'")
 
@@ -392,8 +392,8 @@ def film_projection_filter(boundaries, offset=0):
     # shutter frames: a real projector interrupts light within a film frame.
     layers.extend((
         'pad=iw+4:ih+4:2:2:color=black',
-        "crop=iw-4:ih-4:x='2+round(sin(n*1.7))':y='2+round(sin(n*2.3))':exact=1",
-        "eq=brightness='0.003*sin(2*PI*n*0.173)+0.002*sin(2*PI*n*0.413)':eval=frame"))
+        "crop=iw-4:ih-4:x='2+round(0.75*sin(n*1.7))':y='2+round(0.75*sin(n*2.3))':exact=1",
+        "eq=brightness='0.00225*sin(2*PI*n*0.173)+0.0015*sin(2*PI*n*0.413)':eval=frame"))
     return ','.join(layers)
 
 
