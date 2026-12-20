@@ -76,6 +76,9 @@ while (( $# )); do
       echo '          Prefers hardware H.264 encoding.'
       echo '  --film  Lightweight 35mm-inspired tone, restrained color, and fine moving grain.'
       echo '          Strong deblocking and noise reduction smooth compressed sources.'
+      echo '          Old projection: slight gate weave, lamp flutter, and reel-change cues.'
+      echo '          Simulates 20-minute reels; FILE.mp4.reels.json can supply actual changes.'
+      echo '          Reel map: {"changeovers_seconds":[1198,2395]}; 24 fps film timing.'
       echo '          Keeps resolution and frame rate; applied before titles and logo.'
       echo '          Choose either --film or --ntsc.'
       echo '  --analog  Add VHS softness, color bleed, grain, scanlines, and tracking errors.'
@@ -320,6 +323,78 @@ def film_filter():
             'hqdn3d=4:3:6:4.5,'
             f"lutyuv=y='{tone}':u='128+(val-128)*0.96':v='128+(val-128)*0.98',"
             'noise=c0s=3:c0f=t+u')
+
+
+def film_reel_frames(path, duration):
+    # Four-perf 35mm: 16 frames/foot, 24 fps, 90 feet/minute.
+    # A 2,000-foot reel holds at most 32,000 frames, including its leaders.
+    # Default picture sections use 1,800 feet (20 min), leaving capacity for
+    # handling/leader. These are simulated cuts, not recovered editorial cuts.
+    if not math.isfinite(duration) or duration <= 0:
+        return []
+    total = int(math.floor(duration * 24 + 1e-6))
+    sidecar = Path(str(path) + '.reels.json')
+    if not sidecar.is_file():
+        # Fold an extremely short tail into the preceding reel rather than
+        # inventing a new reel shorter than the cue sequence itself.
+        return list(range(28800, total - 199, 28800))
+    try:
+        values = json.loads(sidecar.read_text())['changeovers_seconds']
+        if not isinstance(values, list):
+            raise ValueError('changeovers_seconds must be a list')
+        frames = []
+        previous = 0
+        for value in values:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise ValueError('changeovers must be numeric seconds')
+            if not math.isfinite(value) or abs(value * 24 - round(value * 24)) > 1e-5:
+                raise ValueError('changeovers must fall on a 24 fps film frame')
+            frame = round(value * 24)
+            if frame - previous < 200 or frame - previous > 32000 or frame >= total:
+                raise ValueError('reels must fit 2,000 feet; changes must precede movie end')
+            frames.append(frame)
+            previous = frame
+        if total - previous > 32000:
+            raise ValueError('final reel exceeds 2,000 feet; add a changeover')
+        return frames
+    except (OSError, ValueError, KeyError, TypeError) as exc:
+        raise RuntimeError(f'Invalid film reel map {sidecar}: {exc}') from exc
+
+
+def film_cue_filter(boundaries, offset=0):
+    # ISO 4241:1978 section 3: 4 cue frames, 168 clear, 4 cue, 24 clear.
+    # Half-open windows: motor [end-200,end-196), change [end-28,end-24).
+    # Work in a virtual 24 fps print clock, sampled at the configured output
+    # rate. At 24 fps each mark is exactly four output frames; at other rates
+    # the duration remains 1/6 second within one output frame of quantization.
+    windows = []
+    for end in boundaries:
+        for distance in (200, 28):
+            first = math.ceil(((end - distance) / 24 - offset) * fps - 1e-6)
+            last = math.ceil(((end - distance + 4) / 24 - offset) * fps - 1e-6)
+            if last > 0:
+                windows.append(f'gte(n,{max(0,first)})*lt(n,{last})')
+    if not windows:
+        return ''
+    # A small dark circular lab cue with a pale rim, inside the picture area.
+    # Render after cleanup and before gate weave; never on titles or black bars.
+    enable = '+'.join(windows)
+    return ("drawtext=font=sans-serif:text='●':fontsize=h*0.035:"
+            "fontcolor=black@0.9:borderw=1:bordercolor=white@0.45:"
+            "x=w-tw-w*0.055:y=h*0.065:"
+            f"enable='{enable}'")
+
+
+def film_projection_filter(boundaries, offset=0):
+    cue = film_cue_filter(boundaries, offset)
+    layers = [cue] if cue else []
+    # Tiny frame registration errors and lamp-output variation. No fake black
+    # shutter frames: a real projector interrupts light within a film frame.
+    layers.extend((
+        'pad=iw+4:ih+4:2:2:color=black',
+        "crop=iw-4:ih-4:x='2+round(sin(n*1.7))':y='2+round(sin(n*2.3))':exact=1",
+        "eq=brightness='0.003*sin(2*PI*n*0.173)+0.002*sin(2*PI*n*0.413)':eval=frame"))
+    return ','.join(layers)
 
 
 def analog_filter(strength=1.0, reactive=False):
@@ -755,7 +830,7 @@ transport_video = ['-c:v','mpeg2video','-threads','2','-q:v','4','-g',str(2*fps)
 transport_audio = ['-c:a','mp2','-b:a','128k','-ar','48000','-ac','2']
 transport_output = ['-f','mpegts','-mpegts_flags','+resend_headers','pipe:1']
 
-def transport_movie(path, offset=0, source=None, has_audio=None):
+def transport_movie(path, offset=0, source=None, has_audio=None, duration=0):
     if source is None: source=path
     if has_audio is None: has_audio='audio' in probe(source,'stream=codec_type')
     cmd=[ffmpeg,'-nostdin','-hide_banner','-loglevel','error']
@@ -763,8 +838,13 @@ def transport_movie(path, offset=0, source=None, has_audio=None):
     cmd+=['-re','-i',str(source)]
     if not has_audio:
         cmd+=['-re','-f','lavfi','-i','anullsrc=r=48000:cl=stereo']
-    vf=(f'fps={fps},scale={w}:{h}:force_original_aspect_ratio=decrease,'
-        f'pad={w}:{h}:(ow-iw)/2:(oh-ih)/2,setsar=1,format=yuv420p')
+    vf=(f'fps={fps},scale={w}:{h}:force_original_aspect_ratio=decrease:'
+        'force_divisible_by=2,setsar=1,format=yuv420p')
+    if film:
+        boundaries = film_reel_frames(path, duration)
+        cmd += ['-filter_threads', '2', '-filter_complex_threads', '2']
+        vf += ',' + film_filter() + ',' + film_projection_filter(boundaries, offset)
+    vf += f',pad={w}:{h}:(ow-iw)/2:(oh-ih)/2'
     wear_filter = ''
     if tape_wear:
         wear_filter = tape_wear_filter(completed_plays.get(path, 0))
@@ -990,7 +1070,7 @@ def movie_cached(path, encoder, probe_source, play_source, cache=None):
         runtime_thread=threading.Thread(target=runtime_worker,daemon=True)
         runtime_thread.start()
     try:
-        byte_count=pump(transport_movie(path,resume_offset,play_source,has_audio),encoder)
+        byte_count=pump(transport_movie(path,resume_offset,play_source,has_audio,duration),encoder)
     except Exception:
         resume_offset+=transport_position
         raise
@@ -1044,8 +1124,6 @@ def run():
     # Keep the demuxer's shared A/V timeline across transport boundaries.
     # Independent frame/sample counters accumulate gaps into permanent drift.
     graph=f'[0:v]fps={fps},format=yuv420p'
-    if film:
-        graph += ',' + film_filter()
     graph += '[base];'
     if logo.is_file():
         # Pipe input is source 0; image 1 is a static, endlessly looped overlay.
