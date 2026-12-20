@@ -75,6 +75,7 @@ while (( $# )); do
       echo '          Keeps aspect ratio, output size, and normal frame rate.'
       echo '          Prefers hardware H.264 encoding.'
       echo '  --film  Lightweight 35mm-inspired tone, restrained color, and fine moving grain.'
+      echo '          Strong deblocking and noise reduction smooth compressed sources.'
       echo '          Keeps resolution and frame rate; applied before titles and logo.'
       echo '          Choose either --film or --ntsc.'
       echo '  --analog  Add VHS softness, color bleed, grain, scanlines, and tracking errors.'
@@ -307,13 +308,17 @@ def ntsc_filter():
 
 def film_filter():
     # A small YUV lookup table handles tone and color without RGB conversion,
-    # extra frame streams, or blur passes. Preserve source detail and cadence.
+    # extra frame streams, or blur passes. Preserve resolution and cadence.
+    # Strong block-edge cleanup and spatial/temporal denoising trade some fine
+    # source texture for a smoother image. Run before grading and fresh grain.
     # Assume the same limited-range SDR signal used by the HLS encoder.
     # A gentle S curve deepens low mids, rounds highlights, and reserves white
     # headroom. Chroma scaling keeps neutral grays neutral.
     tone = ('st(0,clip((val-16)/219,0,1));'
             '16+216*(0.70*ld(0)+0.30*ld(0)*ld(0)*(3-2*ld(0)))')
-    return (f"lutyuv=y='{tone}':u='128+(val-128)*0.96':v='128+(val-128)*0.98',"
+    return ('deblock=filter=strong:block=8:alpha=0.12:beta=0.08:gamma=0.06:delta=0.06,'
+            'hqdn3d=4:3:6:4.5,'
+            f"lutyuv=y='{tone}':u='128+(val-128)*0.96':v='128+(val-128)*0.98',"
             'noise=c0s=3:c0f=t+u')
 
 
