@@ -1,0 +1,34 @@
+#!/bin/zsh -f
+# Install as ~/.local/bin/deploy on any machine with an "oldbook" SSH alias.
+# Each target runs on its own host, using the repo and web root there.
+
+usage() {
+  print -r -- 'Usage: deploy oldbook.work'
+  print -r -- '  Pull the latest pushed changes on oldbook and sync the site to Caddy.'
+}
+
+if (( $# > 1 )); then
+  usage >&2
+  exit 2
+fi
+
+case "${1:-}" in
+  ''|-h|--help) usage; exit 0 ;;
+  oldbook.work|oldbook)
+    server=oldbook
+    publish='
+      set -e
+      cd "$HOME/Projects/oldbook.work"
+      git pull --ff-only
+      rsync -av --no-owner --no-group --exclude=".git" ./ /srv/htmlsrv/oldbook.work/
+      git log -1 --format="Deployed oldbook.work at %h"
+    '
+    ;;
+  *) usage >&2; exit 2 ;;
+esac
+
+if [[ ${HOST%%.*} == "$server" ]]; then
+  exec /bin/sh -c "$publish"
+else
+  exec ssh "$server" "$publish"
+fi
